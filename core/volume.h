@@ -8,9 +8,13 @@
  0 = boot block (not used)
  1 = superblock
  2 = superblock mirror
- 3, 4 = slot 0 root table refcount table
- 5, 6 = slot 1 root table refcount table 
- 7 .. = tree nodes + data blocks; this is given as first to the allocator
+ 3, 4  = slot 0: root table, refcount table
+ 5, 6  = slot 1
+ 7, 8  = slot 2
+ 9, 10 = slot 3
+ 11,12 = slot 4      (4 backup roots + 1 spare, so a commit never
+                      overwrites the tables of a root the superblock lists)
+ 13 .. = tree nodes + data blocks; this is given as first to the allocator
   */
 #ifndef VOLUME_H
 #define VOLUME_H
@@ -23,7 +27,9 @@
 #define SB_PRIMARY   1u
 #define SB_MIRROR    2u
 #define SLOT_BASE    3u          // slot s: table at 3+2s, refs at 4+2s 
-#define FIRST_FREE   7u
+#define NROOTS       4u          // backup roots kept (the last 4 commits)
+#define NSLOTS       (NROOTS + 1u) // table slots: one per root + a spare
+#define FIRST_FREE   (SLOT_BASE + 2u * NSLOTS)
 
 #define MAX_CKPT     16
 #define CKPT_NAME    32
@@ -55,6 +61,10 @@ Slotting:
 the idea is to write the changes into a different slot as the one last written to
 this kind of ping pong system allows you to have a recovery after a crash
  */
+
+// Called by vol_free so upper layers can forget per-volume state (the file
+// layer closes that volume's descriptors: after a crash nothing is open).
+extern void (*vol_on_free)(Volume *v);
 
 Volume *vol_create(Disk *d);      // empty volume in memory
 void    vol_free(Volume *v);      /* forget the in-memory state*/

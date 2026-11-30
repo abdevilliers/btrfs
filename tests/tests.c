@@ -482,6 +482,191 @@ static void test_recovery(void)
     disk_destroy(blank);
 }
 
+static void test_orphans(void)
+{
+    puts("recovery: orphans (file deleted while open)");
+    Disk *d = ramdisk_create();
+    Volume *v = rec_format(d);
+    MountInfo mi;
+
+    /* 1. unlink while open: still readable, slot not reused */
+    fs_write(v, "open.txt", "hello", 5);
+    int fd = bfopen(v, "open.txt", BF_O_RDWR);
+    CHECK(fd >= 0 && bfunlink(v, "open.txt") == 0);
+    CHECK(fs_lookup(&v->live, "open.txt", NULL) == -1);       /* name gone */
+    CHECK(fs_orphan_count(&v->live) == 1);
+    fs_write(v, "other.txt", "other file", 10);               /* must get another inode */
+    char b[16] = {0};
+    CHECK(bfread(fd, b, 15) == 5 && strcmp(b, "hello") == 0);
+    CHECK(bfwrite(fd, " world", 6) == 6);                     /* still writable */
+    CHECK(vol_check(v) == 0);
+
+    /* 2. last close frees it */
+    uint32_t used = alloc_used(v->alloc);
+    CHECK(bfclose(fd) == 0);
+    CHECK(fs_orphan_count(&v->live) == 0);
+    rec_commit(v); rec_commit(v); rec_commit(v); rec_commit(v);  /* past the backup roots */
+    CHECK(alloc_used(v->alloc) < used);
+    CHECK(read_eq(&v->live, "other.txt", "other file"));
+
+    /* 3. two descriptors: freed only after both close */
+    fs_write(v, "two", "x", 1);
+    int f1 = bfopen(v, "two", BF_O_RDONLY), f2 = bfopen(v, "two", BF_O_RDONLY);
+    bfunlink(v, "two");
+    bfclose(f1);
+    CHECK(fs_orphan_count(&v->live) == 1);
+    bfclose(f2);
+    CHECK(fs_orphan_count(&v->live) == 0);
+
+    /* 4. orphan committed, then crash: mount frees it */
+    fs_write(v, "big", "lots of data", 12);
+    fd = bfopen(v, "big", BF_O_RDONLY);
+    bfunlink(v, "big");
+    rec_commit(v);                         /* orphan recorded on disk */
+    vol_free(v);                           /* crash: descriptor never closed */
+    CHECK(rec_mount_ex(d, &v, 0, &mi) == 0);
+    CHECK(mi.orphans_cleaned == 1 && fs_orphan_count(&v->live) == 0);
+    CHECK(read_eq(&v->live, "other.txt", "other file"));
+    CHECK(vol_check(v) == 0);
+    rec_commit(v);
+    vol_free(v);
+    CHECK(rec_mount_ex(d, &v, 0, &mi) == 0 && mi.orphans_cleaned == 0);
+
+    /* 5. a checkpoint holding an orphan: rolling back to it cleans it */
+    fs_write(v, "snap", "s", 1);
+    fd = bfopen(v, "snap", BF_O_RDONLY);
+    bfunlink(v, "snap");
+    ckpt_create(v, "with-orphan");
+    bfclose(fd);
+    CHECK(fs_orphan_count(&v->live) == 0);
+    CowTree t;
+    ckpt_read(v, "with-orphan", &t);
+    CHECK(fs_orphan_count(&t) == 1);
+    ckpt_rollback(v, "with-orphan", 1);
+    CHECK(fs_orphan_count(&v->live) == 0);
+    CHECK(vol_check(v) == 0);
+
+    /* 6. deleting a closed file after a commit, then crash: it comes back */
+    fs_write(v, "keep", "keep me", 7);
+    rec_commit(v);
+    fs_delete(v, "keep");
+    static char junk[MAX_FILE_SIZE];
+    for (int i = 0; i < 8; i++) {           /* try hard to reuse its blocks */
+        char n[8]; snprintf(n, sizeof n, "j%d", i);
+        memset(junk, 'a' + i, sizeof junk);
+        fs_write(v, n, junk, sizeof junk);
+    }
+    vol_free(v);
+    CHECK(rec_mount(d, &v) == 0 && read_eq(&v->live, "keep", "keep me"));
+    CHECK(vol_check(v) == 0);
+    vol_free(v); disk_destroy(d);
+}
+
+static void test_backup_roots(void)
+{
+    puts("recovery: backup roots (mount N commits back, fall back if damaged)");
+    Disk *d = ramdisk_create();
+    Volume *v = rec_format(d);                 /* gen 1: empty */
+    MountInfo mi;
+    fs_write(v, "f", "gen2", 4); rec_commit(v);
+    fs_write(v, "f", "gen3", 4); ckpt_create(v, "c3"); rec_commit(v);
+    fs_write(v, "f", "gen4", 4); rec_commit(v);
+    static char junk[MAX_FILE_SIZE];           /* churn: must not touch old roots */
+    for (int i = 0; i < 10; i++) { memset(junk, 'q', sizeof junk); fs_write(v, "junk", junk, sizeof junk - (uint32_t)i); }
+    vol_free(v);
+
+    Superblock sb;
+    CHECK(rec_read_super(d, &sb) == 0 && sb.nroots == 4);
+    CHECK(sb.roots[0].generation == 4 && sb.roots[3].generation == 1);
+    uint32_t slots = 0;
+    for (int i = 0; i < 4; i++) slots |= 1u << sb.roots[i].slot;
+    CHECK(__builtin_popcount(slots) == 4);     /* each root has its own slot */
+
+    const char *want[] = { "gen4", "gen3", "gen2" };
+    for (int back = 0; back < 3; back++) {
+        CHECK(rec_mount_ex(d, &v, back, &mi) == 0 && mi.root_used == back);
+        CHECK(read_eq(&v->live, "f", want[back]));
+        CHECK(vol_check(v) == 0);
+        vol_free(v);
+    }
+    CHECK(rec_mount_ex(d, &v, 3, &mi) == 0 && fs_lookup(&v->live, "f", NULL) == -1);  /* gen 1 */
+    vol_free(v);
+    CHECK(rec_mount_ex(d, &v, 4, &mi) == -1);  /* only 4 kept */
+
+    /* damage the newest root's table: mount falls back one commit */
+    uint8_t junkblk[BLOCK_SIZE];
+    memset(junkblk, 0x5A, sizeof junkblk);
+    disk_write(d, SLOT_BASE + 2 * sb.roots[0].slot, junkblk);
+    CHECK(rec_mount_ex(d, &v, 0, &mi) == 0);
+    CHECK(mi.root_used == 1 && mi.roots_skipped == 1 && read_eq(&v->live, "f", "gen3"));
+    CowTree t;
+    CHECK(ckpt_read(v, "c3", &t) == 0);        /* that commit's checkpoints too */
+
+    /* keep working from there: new commit is newest, older roots stay usable */
+    fs_write(v, "f", "after fallback", 14);
+    rec_commit(v);
+    CHECK(v->generation == 5);
+    vol_free(v);
+    CHECK(rec_read_super(d, &sb) == 0 && sb.roots[0].generation == 5);
+    CHECK(rec_mount(d, &v) == 0 && read_eq(&v->live, "f", "after fallback"));
+    CHECK(vol_check(v) == 0);
+    vol_free(v);
+    CHECK(rec_mount_ex(d, &v, 2, &mi) == 0 && read_eq(&v->live, "f", "gen3"));
+    vol_free(v);
+
+    /* many commits: always at most 4 roots, slots recycled, all mountable */
+    CHECK(rec_mount(d, &v) == 0);
+    char txt[16];
+    for (int i = 0; i < 12; i++) {
+        snprintf(txt, sizeof txt, "loop%d", i);
+        fs_write(v, "f", txt, (uint32_t)strlen(txt));
+        rec_commit(v);
+    }
+    vol_free(v);
+    for (int back = 0; back < 4; back++) {
+        snprintf(txt, sizeof txt, "loop%d", 11 - back);
+        CHECK(rec_mount_ex(d, &v, back, &mi) == 0 && read_eq(&v->live, "f", txt));
+        CHECK(vol_check(v) == 0);
+        vol_free(v);
+    }
+    disk_destroy(d);
+}
+
+static void test_double_crash(void)
+{
+    puts("recovery: two crashes in a row during superblock writes");
+    for (int first = 0; first < 2; first++) {        /* which copy the 1st crash tears */
+        Disk *inner = ramdisk_create(), *d = faultdisk_create(inner);
+        Volume *v = rec_format(d);
+        fs_write(v, "f", "one", 3);
+        rec_commit(v);
+        /* commit writes: root table, refcounts, primary, mirror (= 0..3) */
+        fs_write(v, "f", "two", 3);                  /* data writes come first */
+        fs_write(v, "g", "x", 1);
+        /* crash 1: tear the primary (first=0) or the mirror (first=1) */
+        long target = first == 0 ? 2 : 3;
+        faultdisk_arm(d, target, 1);
+        rec_commit(v);
+        vol_free(v);
+        faultdisk_arm(d, -1, 0);
+        MountInfo mi;
+        CHECK(rec_mount_ex(d, &v, 0, &mi) >= 0);
+        CHECK(mi.sb_repaired == 1);                  /* the bad copy was rewritten */
+        CHECK(read_eq(&v->live, "f", first == 0 ? "one" : "two"));
+        /* crash 2: tear the OTHER copy during the next commit */
+        fs_write(v, "f", "three", 5);
+        faultdisk_arm(d, first == 0 ? 3 : 2, 1);
+        rec_commit(v);
+        vol_free(v);
+        faultdisk_arm(d, -1, 0);
+        int r = rec_mount_ex(d, &v, 0, &mi);
+        CHECK(r >= 0);                               /* still mountable */
+        if (r >= 0) { CHECK(vol_check(v) == 0); vol_free(v); }
+        disk_destroy(d);
+        disk_destroy(inner);
+    }
+}
+
 int main(void)
 {
     test_files();
@@ -495,6 +680,9 @@ int main(void)
     test_ckpt_persistence();
     test_duplication();
     test_recovery();
+    test_orphans();
+    test_backup_roots();
+    test_double_crash();
     if (failures) { printf("%d check(s) FAILED\n", failures); return 1; }
     puts("all tests passed");
     return 0;

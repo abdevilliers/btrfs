@@ -110,3 +110,69 @@ Disk *filedisk_open(const char *path, int *existed)
     fd->base.nblocks = NBLOCKS;
     return &fd->base;
 }
+
+/* ---------------- Fault-injection disk ---------------- */
+/* After the crash the inner disk is frozen (that is what mount will see).
+ * The program under test keeps running until it returns, so from then on
+ * reads and writes go to a private shadow copy: it stays self-consistent,
+ * but none of it reaches the inner disk. */
+typedef struct { Disk base; Disk *inner; Disk *shadow; long limit, count; int torn, dead; } FaultDisk;
+
+static void fault_read(Disk *d, uint32_t b, void *buf)
+{
+    FaultDisk *f = (FaultDisk *)d;
+    disk_read(f->dead ? f->shadow : f->inner, b, buf);
+}
+
+static void fault_write(Disk *d, uint32_t b, const void *buf)
+{
+    FaultDisk *f = (FaultDisk *)d;
+    if (f->dead) { disk_write(f->shadow, b, buf); return; }
+    if (f->limit >= 0 && f->count == f->limit) {  /* this write is the crash */
+        uint8_t blk[BLOCK_SIZE];
+        f->shadow = ramdisk_create();              /* copy the disk as it is now */
+        for (uint32_t i = 0; i < f->inner->nblocks; i++) {
+            disk_read(f->inner, i, blk);
+            disk_write(f->shadow, i, blk);
+        }
+        disk_write(f->shadow, b, buf);             /* the program thinks it worked */
+        if (f->torn) {                             /* only the start reached the disk */
+            disk_read(f->inner, b, blk);
+            memcpy(blk, buf, FAULT_TORN_BYTES);
+            disk_write(f->inner, b, blk);
+        }
+        f->dead = 1;
+        return;
+    }
+    f->count++;
+    disk_write(f->inner, b, buf);
+}
+
+static void fault_flush(Disk *d)   { FaultDisk *f = (FaultDisk *)d; if (!f->dead) disk_flush(f->inner); }
+static void fault_destroy(Disk *d) { FaultDisk *f = (FaultDisk *)d; disk_destroy(f->shadow); free(f); }
+
+static const DiskOps fault_ops = { fault_read, fault_write, fault_flush, fault_destroy };
+
+Disk *faultdisk_create(Disk *inner)
+{
+    FaultDisk *f = calloc(1, sizeof *f);
+    f->inner = inner;
+    f->limit = -1;
+    f->base.ops = &fault_ops;
+    f->base.nblocks = inner->nblocks;
+    return &f->base;
+}
+
+void faultdisk_arm(Disk *d, long after_writes, int torn)
+{
+    FaultDisk *f = (FaultDisk *)d;
+    disk_destroy(f->shadow);
+    f->shadow = NULL;
+    f->limit = after_writes;
+    f->count = 0;
+    f->torn = torn;
+    f->dead = 0;
+}
+
+long faultdisk_writes(Disk *d) { return ((FaultDisk *)d)->count; }
+int  faultdisk_dead(Disk *d)   { return ((FaultDisk *)d)->dead; }

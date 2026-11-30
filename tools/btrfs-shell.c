@@ -44,11 +44,18 @@ static void help(void)
     "  ckpt-rm-kind <kind>         delete all manual/auto/pre/post checkpoints\n"
     "duplication\n"
     "  cp <src> <dst>              reflink copy: shares data blocks\n"
+    "open files (POSIX descriptors)\n"
+    "  open <file>                 open a file, prints its descriptor number\n"
+    "  read <fd>                   read the whole file through the descriptor\n"
+    "  close <fd>                  close it (frees an orphan on the last close)\n"
     "recovery\n"
     "  commit                      make the current state durable\n"
+    "  roots                       list the backup roots (last 4 commits)\n"
+    "  corrupt-root                damage the newest commit's tables\n"
     "  crash                       quit WITHOUT committing (simulated power loss)\n"
     "  corrupt-sb                  scribble over the primary superblock\n"
     "  exit                        commit and quit\n"
+    "  (start with --backup N to mount the commit N before the newest)\n"
     "other\n"
     "  info                        superblock, space and copy statistics\n"
     "  check                       verify every refcount (fsck)\n"
@@ -62,6 +69,7 @@ static void info(void)
     printf("live root block          : %u (refs %u)\n", v->live.root,
            v->live.root ? alloc_refs(v->alloc, v->live.root) : 0);
     printf("blocks in use            : %u of %u\n", alloc_used(v->alloc), NBLOCKS - FIRST_FREE);
+    printf("orphan files             : %d\n", fs_orphan_count(&v->live));
     printf("nodes copied / in place  : %lu / %lu\n", cowtree_copies, cowtree_inplace);
     printf("disk reads / writes      : %lu / %lu\n", disk->reads, disk->writes);
 }
@@ -129,24 +137,60 @@ static void do_commit(void)
     printf("committed generation %llu\n", (unsigned long long)v->generation);
 }
 
+static int mount_back;   /* --backup N: mount N commits before the newest */
+
 static void mount_or_format(void)
 {
     int existed;
     disk = filedisk_open(path, &existed);
     if (!disk) { perror(path); exit(1); }
-    int r = existed ? rec_mount(disk, &v) : -1;
+    MountInfo mi;
+    int r = existed ? rec_mount_ex(disk, &v, mount_back, &mi) : -1;
+    if (r < 0 && existed && mount_back) {
+        printf("no usable commit %d back on %s\n", mount_back, path);
+        exit(1);
+    }
     if (r < 0) {
         v = rec_format(disk);
         printf("formatted new filesystem on %s\n", path);
-    } else {
-        printf("mounted %s: generation %llu from the %s superblock\n", path,
-               (unsigned long long)v->generation, r == 0 ? "primary" : "MIRROR");
+        return;
+    }
+    printf("mounted %s: generation %llu from the %s superblock\n", path,
+           (unsigned long long)v->generation, r == 0 ? "primary" : "MIRROR");
+    if (mi.root_used)
+        printf("  using backup root: %d commit(s) before the newest\n", mi.root_used);
+    if (mi.roots_skipped)
+        printf("  %d newer root(s) failed their checksums and were skipped\n", mi.roots_skipped);
+    if (mi.sb_repaired && r == 1)
+        puts("  primary superblock was damaged: repaired from the mirror");
+    if (mi.orphans_cleaned)
+        printf("  cleaned up %d orphan file(s) (deleted while open before the crash)\n", mi.orphans_cleaned);
+}
+
+static void list_roots(void)
+{
+    Superblock sb;
+    if (rec_read_super(disk, &sb) < 0) { puts("no valid superblock"); return; }
+    puts("  backup roots in the superblock (newest first):");
+    puts("  back   gen  slot  live root  tables");
+    for (uint32_t i = 0; i < sb.nroots; i++) {
+        uint8_t t[BLOCK_SIZE], r[BLOCK_SIZE];
+        disk_read(disk, SLOT_BASE + 2 * sb.roots[i].slot, t);
+        disk_read(disk, SLOT_BASE + 2 * sb.roots[i].slot + 1, r);
+        int ok = crc32(t, BLOCK_SIZE) == sb.roots[i].table_csum && crc32(r, BLOCK_SIZE) == sb.roots[i].refs_csum;
+        printf("  %4u  %4llu  %4u  %9u  %s%s\n", i, (unsigned long long)sb.roots[i].generation,
+               sb.roots[i].slot, sb.roots[i].live_root, ok ? "checksum OK" : "DAMAGED",
+               sb.roots[i].generation == v->generation ? "   <- mounted" : "");
     }
 }
 
 int main(int argc, char **argv)
 {
-    path = argc > 1 ? argv[1] : "disk.img";
+    path = "disk.img";
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--backup") && i + 1 < argc) mount_back = atoi(argv[++i]);
+        else path = argv[i];
+    }
     mount_or_format();
     puts("toy btrfs shell - type `help`");
 
@@ -181,7 +225,12 @@ int main(int argc, char **argv)
             printf("wrote %s: %d new data block(s)\n", a1, n);
         }
         else if (!strcmp(cmd, "cat") && a1) cat_tree(&v->live, a1);
-        else if (!strcmp(cmd, "rm") && a1) puts(fs_delete(v, a1) ? "no such file" : "deleted");
+        else if (!strcmp(cmd, "rm") && a1) {
+            int before = fs_orphan_count(&v->live);
+            if (fs_delete(v, a1)) puts("no such file");
+            else if (fs_orphan_count(&v->live) > before) puts("deleted (still open: kept as an orphan until the last close)");
+            else puts("deleted");
+        }
         else if (!strcmp(cmd, "blocks") && a1) show_blocks(a1);
         else if (!strcmp(cmd, "checkpoint") && a1) {
             unsigned long before = disk->writes;
@@ -267,6 +316,36 @@ int main(int argc, char **argv)
             puts("primary superblock overwritten with garbage");
         }
         else if (!strcmp(cmd, "info")) info();
+        else if (!strcmp(cmd, "open") && a1) {
+            int fd = bfopen(v, a1, BF_O_RDWR);
+            if (fd < 0) puts("no such file");
+            else printf("opened %s as descriptor %d\n", a1, fd);
+        }
+        else if (!strcmp(cmd, "read") && a1) {
+            static char buf[MAX_FILE_SIZE + 1];
+            int fd = atoi(a1);
+            if (bflseek(fd, 0, BF_SEEK_SET) < 0) { puts("bad descriptor"); continue; }
+            ssize_t n = bfread(fd, buf, MAX_FILE_SIZE);
+            buf[n > 0 ? n : 0] = 0;
+            printf("fd %d: %s\n", fd, buf);
+        }
+        else if (!strcmp(cmd, "close") && a1) {
+            int before = fs_orphan_count(&v->live);
+            if (bfclose(atoi(a1))) puts("bad descriptor");
+            else if (fs_orphan_count(&v->live) < before) puts("closed; it was the last descriptor of a deleted file, so its data is freed now");
+            else puts("closed");
+        }
+        else if (!strcmp(cmd, "roots")) list_roots();
+        else if (!strcmp(cmd, "corrupt-root")) {
+            Superblock sb;
+            if (rec_read_super(disk, &sb) < 0) { puts("no valid superblock"); continue; }
+            uint8_t junk[BLOCK_SIZE];
+            memset(junk, 0x5A, sizeof junk);
+            disk_write(disk, SLOT_BASE + 2 * sb.roots[0].slot, junk);
+            disk_flush(disk);
+            printf("damaged the root table of generation %llu (the newest commit)\n",
+                   (unsigned long long)sb.roots[0].generation);
+        }
         else if (!strcmp(cmd, "check")) {
             int bad = vol_check(v);
             printf(bad ? "check: %d block(s) with wrong refcount\n" : "check: OK, every refcount matches\n", bad);

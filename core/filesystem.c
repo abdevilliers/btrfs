@@ -66,11 +66,56 @@ static int inode_alloc(const InodeTable *it) {
     return -1;
 }
 
+// a volume is going away (unmount or crash): its descriptors die with it
+static void forget_volume(Volume *v) {
+    for (int i = 0; i < MAXOPENFILES; i++)
+        if (g_fdt.slots[i].used && g_fdt.slots[i].vol == v)
+            memset(&g_fdt.slots[i], 0, sizeof(g_fdt.slots[i]));
+}
+
 static int fd_alloc(void) {
+    vol_on_free = forget_volume;
     for (int i = 0; i < MAXOPENFILES; i++) {
         if (g_fdt.slots[i].used == 0) return i;
     }
     return -1;
+}
+
+// how many descriptors have this inode open
+static int open_count(Volume *v, uint32_t inoslot) {
+    int n = 0;
+    for (int i = 0; i < MAXOPENFILES; i++)
+        if (g_fdt.slots[i].used && g_fdt.slots[i].vol == v && g_fdt.slots[i].inode_slot == inoslot) n++;
+    return n;
+}
+
+// free an inode's data pages and the inode itself (it.entries is saved by the caller)
+static void inode_free(Volume *v, InodeTable *it, uint32_t inoslot) {
+    for (int k = 0; k < PAGEPERFILE; k++)
+        clear_page(v, file_page(inoslot, k));
+    memset(&it->entries[inoslot], 0, sizeof(it->entries[inoslot]));  // type = INODE_FREE
+}
+
+int fs_orphan_count(const CowTree *t) {
+    InodeTable it;
+    fs_load_inodes(t, &it);
+    int n = 0;
+    for (int i = 0; i < MAXFILES; i++) n += it.entries[i].type == INODE_ORPHAN;
+    return n;
+}
+
+int fs_orphan_cleanup(Volume *v) {
+    InodeTable it;
+    load_inodes(v, &it);
+    int freed = 0;
+    for (uint32_t i = 0; i < MAXFILES; i++) {
+        if (it.entries[i].type == INODE_ORPHAN && open_count(v, i) == 0) {
+            inode_free(v, &it, i);
+            freed++;
+        }
+    }
+    if (freed) save_inodes(v, &it);
+    return freed;
 }
 
 static FsFile *fd_get(int fd) {
@@ -167,7 +212,17 @@ int bfclose(int fd) {
     FsFile *f = fd_get(fd);
     if (!f) return -1;
 
+    Volume *v = f->vol;
+    uint32_t inoslot = f->inode_slot;
     memset(f, 0, sizeof(*f));
+
+    // last close of an unlinked (orphan) file: now its data can go
+    InodeTable it;
+    load_inodes(v, &it);
+    if (it.entries[inoslot].type == INODE_ORPHAN && open_count(v, inoslot) == 0) {
+        inode_free(v, &it, inoslot);
+        save_inodes(v, &it);
+    }
     return 0;
 }
 
@@ -273,12 +328,13 @@ int bfunlink(Volume *v, const char *name) {
     }
 
     if(it.entries[inoslot].nlink == 0) {
-        int k;
-        for(k = 0; k < PAGEPERFILE; k++) {
-            clear_page(v, file_page(inoslot, k));
+        if(open_count(v, inoslot) > 0) {
+            // still open: keep inode + data as an orphan until the last close
+            it.entries[inoslot].type = INODE_ORPHAN;
+        } else {
+            // zeroes everything, which also sets type = INODE_FREE (0)
+            inode_free(v, &it, inoslot);
         }
-        // zeroes everything, which also sets type = INODE_FREE (0)
-        memset(&it.entries[inoslot], 0, sizeof(it.entries[inoslot]));
     }
 
     save_inodes(v, &it);
@@ -290,14 +346,14 @@ int bfrename(Volume *v, const char *oldname, const char *newname) {
     if(oldname[0] == '\0' || newname[0] == '\0') return -1;
     if(strlen(newname) >= NAMELEN) return -1;
 
-    // renaming to itself is a no-op
-    if(!strcmp(oldname, newname)) return 0;
-
     DentryTable dt;
     load_dentries(v, &dt);
 
     int old_idx = dentry_find(&dt, oldname);
     if(old_idx < 0) return -1;
+
+    // renaming an existing file to itself is a no-op
+    if(!strcmp(oldname, newname)) return 0;
 
     // if newname already exists, unlink it first (posix rename overwrites)
     if(dentry_find(&dt, newname) >= 0) {

@@ -190,36 +190,64 @@ higher count.
 
 ```c
 typedef struct {
-    uint32_t magic, csum;       /* "BTRF", CRC32 of this struct */
-    uint64_t generation;        /* commit number */
-    uint32_t live_root;
-    uint32_t slot;              /* 0/1: where table + refcounts are */
-    uint32_t nblocks, block_size;
-} Superblock;                   /* at block 1, mirror at block 2 */
+    uint64_t generation;           /* commit number */
+    uint32_t live_root, slot;      /* slot: where its root table + refcounts are */
+    uint32_t table_csum, refs_csum;/* CRC32 of those two blocks */
+} RootBackup;
+
+typedef struct {
+    uint32_t magic, csum;          /* "BTRF", CRC32 of this struct */
+    uint32_t nblocks, block_size, nroots, pad;
+    RootBackup roots[4];           /* the last 4 commits, newest first */
+} Superblock;                      /* at block 1, mirror at block 2 */
 ```
 
-**rec_commit**
-1. New nodes/data are already on disk, only in blocks free in both `refs` and `committed`.
-2. Write root table and refcount table into the spare slot (`slot ^ 1`).
-3. Flush.
-4. Write superblock (generation + 1), flush, write mirror, flush.
-5. `committed = refs`.
+Five table slots (blocks 3–12): one per backup root plus a spare, so a
+commit always writes its tables into a slot no listed root uses. The
+allocator keeps the reference tables of the last 4 commits **in the same
+order as the superblock's list** and treats a block as in use if any of them
+uses it, so every listed root stays mountable. (Both details were found by
+the randomised stress test: with 4 slots a crash mid-commit could damage the
+oldest listed root, and with the history in a different order than the list,
+a backup mount followed by commits left a listed root unprotected.)
 
-**rec_mount**
-1. Read both superblocks.
-2. Keep those with correct magic and checksum; take the highest generation.
-3. Load the root table and refcounts from its slot (`committed = refs`).
-4. `live.root = sb.live_root` — the live tree and every checkpoint are back.
+**rec_commit**
+1. New nodes/data are already on disk, only in blocks no recent commit uses.
+2. Pick the slot that no listed root uses; write the root table and refcount table there.
+3. Flush.
+4. Superblock = new root + the 3 previous roots; write it, flush, write the mirror, flush.
+5. The allocator records the commit and forgets the oldest one.
+
+**rec_mount / rec_mount_ex(back)**
+1. Read both superblocks; keep those with correct magic and checksum; take the newest. If the other copy is damaged or older, rewrite it now, so two crashes in a row cannot break both copies.
+2. Starting at root `back`, take the first root whose two tables match their checksums (fallback past damaged roots).
+3. Load its root table and refcounts; protect the blocks of every listed root, in list order (a damaged root keeps its place, unprotected).
+4. `live.root = root.live_root` — the live tree and every checkpoint are back.
+5. Orphan cleanup: free every inode marked orphan (no descriptor survives a crash).
+
+**Orphans.** `bfunlink` of a file that a descriptor still has open marks its
+inode `INODE_ORPHAN` instead of freeing it; reads and writes through the
+descriptor keep working; the last `bfclose` frees it. Because the mark is in
+the inode table (a page of the tree), it is committed like everything else,
+and `fs_orphan_cleanup` at mount frees orphans left by a crash. Rolling back
+to a checkpoint that holds an orphan also cleans it. Freeing a volume
+(`vol_free`, i.e. unmount or crash) closes its descriptors through the
+`vol_on_free` hook.
 
 **Why a crash is safe at every point**
 
 | crash during | result at mount |
 |---|---|
-| normal operation (before step 2) | old superblock → old slot → old tree, untouched because its blocks were never reused |
-| step 2–3 | spare slot half written but no superblock points at it |
-| step 4, primary torn | primary fails CRC, mirror (old gen) used |
+| normal operation (before step 2) | old superblock → old root → old tree, untouched because its blocks are protected |
+| step 2–3 | the slot being written belongs to no root that is kept; nothing points at it |
+| step 4, primary torn | primary fails CRC, mirror (previous commit) used |
 | step 4, between primary and mirror | primary has the higher generation, used |
 
-Tests cover: commit → change → drop volume → mount (state and checkpoints
-back, `vol_check == 0`); corrupted primary → mirror; file disk across a real
-close/reopen; blank disk → mount fails.
+**Crash-injection test** (`tests/crash_test.c`). `faultdisk_create` wraps a
+RAM disk; `faultdisk_arm(d, k, torn)` makes write `k` the last one to reach
+the disk (torn: only its first 64 bytes). After the crash the program keeps
+running on a private copy, so the frozen disk is exactly what a power cut
+would leave. The test runs an operation of 63 writes, crashes at each write
+clean and torn (128 runs), mounts, and requires exactly the old or the new
+state with `vol_check() == 0`. Result: 124 old, 4 new, 0 broken; the torn
+superblock case mounts from the mirror.

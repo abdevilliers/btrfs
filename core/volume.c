@@ -12,9 +12,12 @@ Volume *vol_create(Disk *d)
     return v;
 }
 
+void (*vol_on_free)(Volume *v);
+
 void vol_free(Volume *v)
 {
     if (!v) return;
+    if (vol_on_free) vol_on_free(v);
     alloc_destroy(v->alloc);
     free(v);
 }

@@ -1,10 +1,21 @@
+# Screencasts
+
+| script | recording | demo | length |
+|---|---|---|---|
+| `screencast.sh` | [checkpt_demo_video.mov](checkpt_demo_video.mov) | every kind of checkpoint | about 5 min |
+| `recovery.sh` | [recovery_demo_video.mov](recovery_demo_video.mov) | crash recovery: commit/crash, orphans, no early block reuse, superblock mirror, backup roots, crash at every write | about 5 min |
+
+Both are recorded the same way (Option A or B below); replace the script name.
+
+---
+
 # Screencast: every kind of checkpoint
 
-**Recording:** [checkpointing_recording.mov](checkpointing_recording.mov)
+**Recording:** [checkpt_demo_video.mov](checkpt_demo_video.mov)
 
 `screencast.sh` plays the whole demo by itself: it types each command
 character by character into the real `btrfs-shell`, with a title card and
-captions for each part. It takes about 6 minutes.
+captions for each part. It takes about 5 minutes.
 
 | part | shows |
 |---|---|

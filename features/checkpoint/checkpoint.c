@@ -151,7 +151,8 @@ static int rollback_slot(Volume *v, int slot, int keep_newer)
     if (target) alloc_ref(v->alloc, target);              /* live gets a ref */
     cowtree_drop(v->disk, v->alloc, v->live.root, DEPTH); /* old live tree */
     v->live.root = target;
-
+    fs_orphan_cleanup(v);           /* the restored tree may hold orphans
+                                       whose descriptors are long gone */
     if (!keep_newer)
         for (int i = 0; i < MAX_CKPT; i++)
             if (v->table[i].used && v->table[i].id > id) drop_entry(v, i);

@@ -46,5 +46,24 @@ expect "$out" "deleted 2 auto checkpoint(s)"         "delete all of one kind"
 expect "$out" "deleted"                              "delete by id"
 expect "$out" "check: OK"                            "refcounts correct after deletes"
 
+echo "shell end-to-end: recovery (orphans, backup roots, damaged root)"
+rm -f "$IMG"
+out=$(run 'write report.txt important\nopen report.txt\nrm report.txt\nread 0\ncommit\ncrash\n')
+expect "$out" "kept as an orphan"                    "delete while open -> orphan"
+expect "$out" "fd 0: important"                      "orphan still readable through its fd"
+out=$(run 'ls\nwrite v.txt gen-a\ncommit\nwrite v.txt gen-b\ncommit\nwrite v.txt gen-c\ncommit\ncrash\n')
+expect "$out" "cleaned up 1 orphan file(s)"          "mount after crash frees the orphan"
+out=$(printf 'cat v.txt\ncrash\n' | $SHELL_BIN "$IMG" --backup 2)
+expect "$out" "using backup root: 2 commit(s)"       "mount 2 commits back"
+expect "$out" "btrfs> gen-a"                         "old commit's data"
+out=$(run 'corrupt-root\ncrash\n')
+out=$(run 'cat v.txt\nroots\ncheck\nexit\n')
+expect "$out" "1 newer root(s) failed their checksums" "damaged newest root is skipped"
+expect "$out" "btrfs> gen-b"                         "fell back to the previous commit"
+expect "$out" "DAMAGED"                              "roots lists the damaged root"
+expect "$out" "check: OK"                            "refcounts correct after fallback"
+out=$(run 'write f x\nopen f\nrm f\nclose 0\ncrash\n')
+expect "$out" "its data is freed now"                "last close frees an orphan"
+
 rm -f "$IMG"
 if [ $fails -eq 0 ]; then echo "shell test passed"; else echo "$fails shell check(s) FAILED"; exit 1; fi
