@@ -79,7 +79,7 @@ struct FileOps {
     int32_t (*lseek)(int fd, int32_t offset, int whence);
     int (*close)(int fd);
 };
-typedef struct FileOps FileOps;
+
 struct FsFile {
     int used;
     Volume *vol; // the volume it belongs to
@@ -88,7 +88,6 @@ struct FsFile {
     int flags; // access mode
     const FileOps *fops;
 };
-typedef struct FsFile FsFile;
 
 typedef struct {FsFile slots[MAXOPENFILES]; } FdTable;
 
@@ -109,4 +108,11 @@ page_t fs_file_page(uint32_t inode_slot, uint32_t k);
 void   fs_load_inodes(const CowTree *t, InodeTable *it);
 void   fs_load_dentries(const CowTree *t, DentryTable *dt);
 
-#endif 
+// orphans: free every orphan inode that no descriptor has open (called by
+// mount after a crash, and after a rollback). Returns how many were freed.
+int    fs_orphan_cleanup(Volume *v);
+int    fs_orphan_count(const CowTree *t);
+
+
+
+#endif
