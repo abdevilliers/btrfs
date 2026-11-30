@@ -251,3 +251,41 @@ would leave. The test runs an operation of 63 writes, crashes at each write
 clean and torn (128 runs), mounts, and requires exactly the old or the new
 state with `vol_check() == 0`. Result: 124 old, 4 new, 0 broken; the torn
 superblock case mounts from the mirror.
+
+# Filesystem & Duplication Reference
+
+## Structs (`filesystem.h`)
+
+* **`Inode`**: Stores file metadata on Page `0` (`ino`, `type`, `size`, `nlink`, `mode`).
+* **`Dentry`**: Mapping file name `name[24]` to an `Inode`. 
+* **`InodeTable`**: Fixed-size table of `MAXFILES` (`15`) `Inode` entries stored on Page `0`.
+* **`DentryTable`**: Fixed-size table of `MAXDENTRIES` (`32`) `Dentry` entries stored on Page `1`.
+* **`FsFile`**: Represents an open file descriptor slot in memory, tracking `used`, `vol`, `inode_slot`, byte `offset`, access `flags`, and a `fops` vtable pointer.
+* **`FdTable`**: In-memory table of `MAXOPENFILES` (`32`) `FsFile` slots (`g_fdt`).
+* **`FileOps`**: Function-pointer ops table for the eight POSIX file operations (`open`, `creat`, `read`, `write`, `lseek`, `rename`, `unlink`, `close`).
+
+---
+
+## Functions
+
+### POSIX File Operations (`filesystem.h`)
+
+* **`bfopen(Volume *v, const char *name, int flags)`**: Opens an existing file(or creates), handles `BF_O_TRUNC` and `BF_O_APPEND`, and returns an open file descriptor (`fd`).
+* **`bfcreat(Volume *v, const char *name, uint32_t mode)`**: Creates or truncates a file for writing (`bfopen` with `BF_O_WRONLY | BF_O_CREAT | BF_O_TRUNC`).
+* **`bfread(int fd, void *buf, size_t count)`**: Reads up to `count` bytes from `fd` starting at its current `offset` across 4 KiB pages, advancing `offset`.
+* **`bfwrite(int fd, const void *buf, size_t count)`**: Performs chunked read-modify-write across 4 KiB pages via CoW, updates `offset`, and grows `Inode.size` if written past EOF.
+* **`bflseek(int fd, int32_t offset, int whence)`**: Moves `fd`'s byte cursor relative to start (`BF_SEEK_SET`), current position (`BF_SEEK_CUR`), or EOF (`BF_SEEK_END`).
+* **`bfrename(Volume *v, const char *oldname, const char *newname)`**: Updates a file's `Dentry` name on Page `1` (overwriting `newname` if it exists) while leaving its `Inode` and data blocks unchanged.
+* **`bfunlink(Volume *v, const char *name)`**: Clears the file's `Dentry`, decrements `nlink`, and frees its `CowTree` data pages when `nlink` reaches `0`.
+* **`bfclose(int fd)`**: Releases the `FsFile` slot in the descriptor table.
+
+### Layout Helpers (`filesystem.h`)
+
+* **`fs_file_page(uint32_t inode_slot, uint32_t k)`**: Computes the `CowTree` logical page number.
+* **`fs_load_inodes(const CowTree *t, InodeTable *it)`**: Reads Page `0` from `t` and unpacks it into `it`.
+* **`fs_load_dentries(const CowTree *t, DentryTable *dt)`**: Reads Page `1` from `t` and unpacks it into `dt`.
+
+### Reflink Duplication (`duplication.h`)
+
+* **`dup_copy_page(Volume *v, uint32_t from, uint32_t to)`**: Duplicates page `from` into `to`.
+* **`dup_copy_file(Volume *v, const char *src, const char *dst)`**: Creates a destination inode/dentry for `dst`, copies its byte size from `src`, and reflinks all `16` data pages via `dup_copy_page` with zero data block copies.
