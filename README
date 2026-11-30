@@ -1,0 +1,473 @@
+TOY BTRFS -- A COPY-ON-WRITE FILESYSTEM IN C
+
+
+
+1. NAMES
+--------------------------------------------------------------------------------
+
+  Name                     ID
+  -----------------------  --------------
+  Christy George Joseph    2025H1030026G
+  Pruthu Gambhir           2023AAPS1059G
+  Arnav Sharma             2023A8PS1133G
+
+Work split:
+
+  Name                     Modules Implemented                          Contribution
+  -----------------------  -------------------------------------------  ------------
+  Christy George Joseph    first versions of disk, allocator, COW        33%
+                           tree, volume and inode list; checkpointing
+  Pruthu Gambhir           file layer (filesystem.c: inodes, dentries,   33%
+                           file descriptors), core documentation;
+                           duplication
+  Arnav Sharma             recovery; work on the shared core          33%
+
+Help from outside the group: see section 7.
+
+
+2. OVERVIEW
+--------------------------------------------------------------------------------
+
+A small version of the btrfs filesystem, written in C11. Like real btrfs it
+never overwrites data in place: every change goes to a new block, and blocks
+that two versions have in common are shared using reference counts.
+
+On top of that core we built three features:
+
+  Checkpointing   Read-only copies of the whole filesystem: manual, auto and
+                  pre/post. Roll back to any of them, diff, undo.
+                  (btrfs snapshots, with the kinds from snapper)
+  Duplication     Copy a file without copying its data; the copies split
+                  apart only when one is written. (cp --reflink)
+  Recovery        Crash-safe commits, a superblock mirror, backup roots for
+                  the last 4 commits, cleanup of files deleted while open.
+                  Tested by crashing at every disk write.
+
+All three rest on one idea: blocks are shared, and a reference count says how
+many things still use each one.
+
+Demo videos:
+
+  demo_scripts_and_video/checkpt_demo_video.mov     checkpoints
+  demo_scripts_and_video/recovery_demo_video.mov    crash recovery
+
+
+3. FILES IN THE DIRECTORY
+--------------------------------------------------------------------------------
+
+  README.txt     This file.
+  Makefile       Build rules. Targets: all (default), test, demo, shell, clean.
+
+core/            Code every feature uses.
+
+  disk.h/.c:        The Disk type: RAM disk, file disk, and a fault disk
+                    that "loses power" after a chosen write.
+  allocator.h/.c:   Free space and the reference count of each block.
+  cowtree.h/.c:     The copy-on-write tree: page number -> block.
+  volume.h/.c:      The live tree, the table of checkpoints, and fsck.
+  filesystem.h/.c:  The POSIX-like file API: inodes, dentries, file
+                    descriptors.
+  fs.h/.c:          Helpers that read and write whole files in any tree.
+
+features/
+
+  checkpoint/:      Checkpoint kinds, rollback, undo, diff.
+  duplication/:     Reflink copies of pages and files.
+  recovery/:        Superblock and mirror, backup roots, commit, mount.
+
+tools/
+
+  btrfs-shell.c:    The interactive shell.
+  fs-shell.c:       A second, simpler shell on fs_demo.img (not built by make).
+
+demo/              demo.c (all features), demo_checkpoints.c (one per kind).
+tests/             tests.c, crash_test.c, stress_test.c, shell_test.sh.
+demo_scripts_and_video/
+                   The two recordings and the scripts that play the demos.
+docs/DESIGN.md     More detail on the data structures and algorithms.
+
+Generated / not in the repo:
+
+  build/        The binaries, created by make.
+  *.img         Disk images created by the shell and the demo scripts.
+
+Each layer only calls the one below it:
+
+    features -> fs -> filesystem -> volume -> cowtree -> allocator -> disk
+
+
+4. HOW TO COMPILE AND HOW TO RUN
+--------------------------------------------------------------------------------
+
+COMPILING
+
+    make
+
+  Compiler:  cc (clang on macOS, gcc on Linux)
+  Flags:     -std=c11 -Wall -Wextra -g -O1
+  Tested on: macOS
+
+    make clean    # removes build/ and disk.img
+
+RUNNING
+
+    make test     # unit tests, crash test, stress test and a shell test
+    make demo     # narrated demo of every feature
+    make shell    # interactive shell on disk.img (files kept between runs)
+
+Other things you can run:
+
+    ./build/demo-checkpoints all        # or manual, auto, prepost, rollback,
+                                        # persist; add --pause to step through
+    ./build/crash-test -v               # crash at every disk write
+    ./demo_scripts_and_video/screencast.sh   # checkpoint demo, types itself
+    ./demo_scripts_and_video/recovery.sh     # recovery demo, types itself
+
+THE SHELL
+
+./build/btrfs-shell disk.img mounts the disk file, or formats it if new.
+
+  group         commands
+  ------------  ---------------------------------------------------------------
+  Files         ls, write <f> <text>, append <f> <text>, cat <f>, rm <f>,
+                mv <old> <new>, fill <f> <kb> <char>,
+                blocks <f> (each page's block and reference count)
+  Checkpoints   checkpoint <name>, auto <keep> / auto off, pre, post <pre-id>,
+                undo <pre-id>, diff <ckpt> [<ckpt>], checkpoints,
+                rollback <N>, rollback-drop <N>, rollback-to <ckpt>,
+                ckpt-ls <ckpt>, ckpt-cat <ckpt> <f>, ckpt-rm <ckpt>,
+                ckpt-rm-kind <kind>
+  Duplication   cp <src> <dst> (reflink)
+  Open files    open <f> (prints a descriptor), read <fd>, close <fd>
+  Recovery      commit, crash (quit without committing), corrupt-sb,
+                roots (list backup roots), corrupt-root,
+                exit (commit and quit)
+                Start with --backup N to mount the commit N before the newest.
+  Other         info, check (fsck), format, help
+
+./build/fs-shell to demonstrate the implemented features of filesystem
+
+group         commands
+  ------------  ---------------------------------------------------------------
+  Files         ls, write <f> <text>, append <f> <text>,
+                seekwrite <f> <off> <text>, fill <f> <kb> <char>,
+                cat <f>, mv <old> <new>, rm <f>,
+                blocks <f>
+  Open files    open <f> , seek <fd> <off>,
+                read <fd>, close <fd>
+  Duplication   cp <src> <dst>
+  Recovery      commit, crash ,
+                exit 
+  Other         info, check (fsck), help
+
+5. STRUCTURE OF THE PROGRAM
+--------------------------------------------------------------------------------
+
+DISK LAYOUT
+
+The disk is 1024 blocks of 4 KiB (4 MiB).
+
+  block 0       boot block (unused, as in btrfs)
+  block 1       superblock: magic, checksum, the last 4 commits
+                ("backup roots")
+  block 2       superblock mirror
+  block 3-12    5 slots (4 backup roots + 1 spare), each a root table
+                (the checkpoints) + the reference count table
+  block 13 on   tree nodes and data blocks, given out by the allocator
+
+Inside every tree (the live filesystem and each checkpoint):
+
+  page 0              inode table: 15 inodes (ino, type, size, nlink, mode)
+  page 1              dentry table: 32 entries, name -> inode slot
+  page 2 + i*16 + k   page k of the file in inode slot i (up to 64 KiB/file)
+
+The inode and dentry tables are pages of the tree too, so a checkpoint saves
+file names, sizes and contents together.
+
+DISK (core/disk.h)
+
+Disk is a struct with a table of functions (read, write, flush, destroy).
+Each kind of disk puts a Disk first in its own struct and fills in the table.
+
+  ramdisk_create()           Disk in memory. Its contents stay after the
+                             Volume is thrown away: that is how a crash is
+                             simulated.
+  filedisk_open(path, &e)    Disk in a file, so data survives a restart.
+  disk_read / disk_write     One block; bounds-checked; counted for stats.
+  disk_flush                 fflush + fsync. Recovery uses it to order writes.
+  faultdisk_create(inner)    Crash testing: wraps a disk and "loses power" at
+  faultdisk_arm(d, k, torn)  write k. With torn, only the first 64 bytes of
+                             that write land.
+
+ALLOCATOR (core/allocator.h)
+
+Plays the part of the btrfs extent tree. Per block it keeps:
+
+  refs[b]        how many parents (tree slots or checkpoints) point at b now
+  committed[b]   whether any of the last 4 commits uses b
+
+A block is free only if both are 0, so alloc_block never hands out a block a
+recent commit still needs. A deleted file's blocks become reusable only after
+4 newer commits. This is what makes crash recovery work.
+
+  alloc_ref / alloc_unref           add / remove a reference
+  alloc_refs / alloc_is_committed   read the counts (used by copy-on-write)
+  alloc_commit                      record the counts as the newest commit,
+                                    forget the oldest
+  alloc_table / alloc_load          save and load the table
+  alloc_protect                     protect an older commit's blocks (mount
+                                    of a backup root)
+  alloc_used                        blocks in use (stats)
+
+COPY-ON-WRITE TREE (core/cowtree.h)
+
+Our version of a btrfs FS tree. Maps a page number (0-255) to a data block.
+Each node is one block with 4 child pointers; the tree is 4 levels deep. A
+child of 0 means empty.
+
+  cowtree_get     walk to the page's block; 0 if never written
+  cowtree_set     point a page at a new block; walks top-down, applying the
+                  copy-on-write rule to each node, then drops the old block
+  cowtree_drop    remove one reference to a subtree; goes into the children
+                  only if the count reaches 0
+  cowtree_visit   visit every block of a tree (used by fsck)
+
+The copy-on-write rule (node_cow, before a node is changed):
+
+  refs == 1, not in the last commit   change it in place
+  refs > 1 (shared)                   copy it; each child gains a reference,
+                                      the original loses one
+  refs == 1, in the last commit       copy it, so the committed version
+                                      stays intact
+
+VOLUME (core/volume.h)
+
+The live tree, the table of checkpoints, and the generation of the last
+commit.
+
+  vol_create / vol_free   create / forget the in-memory volume
+  vol_write_page          write data to a NEW block, then cowtree_set
+  vol_read_page           read a page from any tree; zeros if empty
+  vol_tree                read-only view of any tree root
+  vol_check               small fsck: recounts every reference from the live
+                          tree and all checkpoints, compares with the
+                          allocator. 0 = healthy. Every test calls it.
+
+FILES (core/filesystem.h)
+
+One flat directory. Names live in dentries, metadata in inodes (btrfs:
+DIR_ITEM -> INODE_ITEM -> data). Inode numbers start at 257 as in btrfs. Open
+files go in a file descriptor table; the operations are also in a FileOps
+table.
+
+  bfopen(v, name, flags)   open, return a descriptor. Flags: BF_O_RDONLY,
+                           BF_O_WRONLY, BF_O_RDWR, BF_O_CREAT, BF_O_TRUNC,
+                           BF_O_APPEND
+  bfcreat(v, name, mode)   bfopen with WRONLY | CREAT | TRUNC
+  bfread(fd, buf, n)       read from the offset, page by page, up to EOF
+  bfwrite(fd, buf, n)      write at the offset (or EOF with APPEND); files
+                           grow to 64 KiB. Unchanged pages are not
+                           rewritten, so they stay shared with checkpoints.
+  bflseek(fd, off, whence) BF_SEEK_SET, BF_SEEK_CUR, BF_SEEK_END
+  bfrename(v, old, new)    change the dentry only; replaces new if it exists
+  bfunlink(v, name)        remove the dentry, lower nlink. At 0: free the
+                           data, or, if still open, mark the inode ORPHAN
+                           and keep the data until the last close
+  bfclose(fd)              release; last close of an orphan frees it
+  fs_orphan_cleanup(v)     free every orphan nothing has open (called by
+                           mount and after a rollback)
+
+The helpers in core/fs.h take a tree instead of a descriptor, so the same
+code reads the live filesystem or any checkpoint: fs_lookup, fs_list,
+fs_read, fs_write (whole file, skips unchanged pages), fs_delete.
+
+CHECKPOINTING (features/checkpoint/checkpoint.h)
+
+A checkpoint is one entry in the root table pointing at a tree root. Taking
+one copies 0 blocks: the live root just gains a reference. Later changes see
+refs > 1 on their path and copy only that path, so a checkpoint costs space
+only for what changes after it.
+
+  kind     function               purpose                    deleted by
+  -------  ---------------------  -------------------------  ------------------
+  manual   ckpt_create(v, name)   a point you name           the user
+  auto     ckpt_auto(v, keep)     taken on every commit      itself: newest
+                                                             <keep> kept
+  pre      ckpt_pre(v)            state before an operation  the user
+  post     ckpt_post(v, pre_id)   state after it, linked     the user
+                                  to its pre
+
+  ckpt_rollback_back(v, N, keep)   roll back to the checkpoint N back (1 =
+                                   newest), any kind, any N, same cost for
+                                   every N. keep = 1 keeps newer ones.
+  ckpt_rollback(v, name_or_id, k)  same, by name or id
+  ckpt_undo(v, pre_id)             roll back to a pre; the post stays, so
+                                   redo = roll back to the post
+  ckpt_diff(v, a, b, fn, ctx)      files added, removed or modified between
+                                   two checkpoints (or one and the live
+                                   files); compares block numbers first
+  ckpt_read(v, name, &tree)        read-only tree, read without rolling back
+  ckpt_list / ckpt_find            list (newest first) / find by name or id
+  ckpt_delete / ckpt_delete_kind   delete one / all of a kind
+
+Rollback: the target root gains a reference, the old live tree is dropped
+(freeing only what nothing else uses), the target becomes the live root. Up
+to 16 checkpoints. Manual names must be unique, not all digits, and not start
+with auto-, pre- or post-.
+
+DUPLICATION (features/duplication/duplication.h)
+
+  dup_copy_page(v, from, to)   page "to" points at page "from"'s block, which
+                               gains a reference. 0 data blocks copied.
+  dup_copy_file(v, src, dst)   reflink copy of a whole file: new inode and
+                               dentry, every page shared, size copied
+
+A later write to either copy goes to a new block; the shared block drops from
+2 references to 1 and the other file still reads the original.
+
+RECOVERY (features/recovery/recovery.h)
+
+The superblock (block 1, mirror in block 2) has a magic number, a CRC32 and
+the last 4 commits, newest first. Each records its generation, live root, the
+slot holding its root table and counts, and a CRC32 of those two blocks.
+
+  rec_format(disk)          empty filesystem, committed as generation 1
+  rec_commit(v)             make the state durable, in this order:
+                              1. new blocks are already on disk, in free
+                                 space only
+                              2. root table + counts go to the spare slot
+                                 (5 slots, 4 commits: no backup is touched)
+                              3. flush
+                              4. superblock, flush, mirror, flush
+                              5. the allocator records the commit
+  rec_mount(disk, &v)       read both superblocks, use the newest valid one,
+                            rewrite the other if damaged or older, load the
+                            newest commit whose tables pass their checksums.
+                            Returns 0 primary, 1 mirror, -1 not formatted.
+  rec_mount_ex(disk, &v,    same, starting <back> commits before the newest
+               back, &info) (btrfs -o usebackuproot); falls back past a
+                            damaged commit
+  rec_read_super(disk, &sb) newest valid superblock (shell "roots")
+
+What it handles:
+
+  - A crash at any point: the last commit's blocks were never reused, so
+    mount finds it whole. Later changes are lost; nothing is half applied.
+  - A torn superblock write: that copy fails its checksum, mount uses the
+    mirror and repairs the bad copy.
+  - Two crashes in a row tearing different copies: the first mount repairs,
+    so the second can only hit one copy.
+  - A file deleted while open, then a crash: the orphan mark was committed,
+    so mount frees it.
+  - A deleted file's blocks reused too early: cannot happen, the last 4
+    commits' blocks are protected.
+  - The newest commit's tables damaged: mount falls back to the previous one.
+  - Wanting an older state: rec_mount_ex(..., back = N, ...) or
+    btrfs-shell disk.img --backup N.
+
+TESTS AND DEMOS
+
+  tests/tests.c         14 groups: files and the POSIX API; every checkpoint
+                        kind (retention, pairs, diff, undo/redo, rollback for
+                        every N, full table, bad names); duplication; crash
+                        and remount; torn superblock; file disk across a
+                        restart; orphans; backup roots; two crashes in a row.
+                        Every scenario also checks vol_check() == 0.
+  tests/crash_test.c    One operation makes 63 disk writes. The test crashes
+                        at each, clean and torn (128 crashes), and checks the
+                        result is exactly the old or the new state with every
+                        reference count right. All 128 pass.
+  tests/stress_test.c   Random operations run against the filesystem and an
+                        in-memory model at the same time, compared after
+                        every step: writes, renames, reflinks, every
+                        checkpoint kind, rollbacks, deleting open files,
+                        commits, crashes (also mid-commit, torn), older
+                        mounts. make test runs 200 seeds x 400 operations;
+                        it has also passed 1,000 x 1,000 (45,465 crashes).
+  tests/shell_test.sh   Drives the real shell through exits, crashes and
+                        restarts (33 checks).
+  demo/                 Narrated demos: all features, and one per checkpoint
+                        kind.
+  demo_scripts_and_video/ Videos for all the features
+
+
+6. WHAT IS AND IS NOT IMPLEMENTED
+--------------------------------------------------------------------------------
+
+IMPLEMENTED AND WORKING
+
+  - Copy-on-write tree with reference-counted, shared blocks
+  - Allocator that protects the blocks of the last 4 commits
+  - Flat directory with inodes, dentries and a file descriptor table
+  - POSIX-like open, creat, read, write, lseek, rename, unlink, close
+  - Orphan inodes for files deleted while open
+  - Manual, auto and pre/post checkpoints; rollback N back; undo; diff
+  - Reflink copies of pages and files
+  - Crash-safe commit, superblock mirror with self-repair, 4 backup roots
+    with checksums and fallback
+  - fsck (vol_check), interactive shell, demos, crash and stress tests
+
+NOT IMPLEMENTED
+
+  - Real B-trees with (objectid, type, offset) keys, splitting and merging.
+    A fixed 4-child, 4-level tree shows copy-on-write and sharing just as
+    well, and is much shorter and easier to check.
+  - Nested directories. INODE_DIR exists, but path lookup and directory
+    inodes were not added.
+  - Hard links. nlink is kept and bfunlink respects it, but nothing creates
+    a second name.
+  - Permissions, owners, timestamps. mode is stored, not enforced.
+  - Chunk tree, multiple devices, RAID. One device, fixed layout.
+  - Extent tree as B-tree items with back-references. Our counts are a plain
+    table saved whole at each commit; enough for 1024 blocks.
+  - Checksums of tree nodes and data blocks, scrub. Only the superblock and
+    the root/refcount tables are checksummed.
+  - Compression, send/receive, quotas, the log tree (fast fsync).
+  - Writable snapshots (subvolumes). Checkpoints are read-only.
+  - Deduplication by scanning for identical data.
+  - Concurrency, FUSE. Single-threaded, used through our shell.
+
+
+7. HELP FROM OUTSIDE THE GROUP
+--------------------------------------------------------------------------------
+
+  Claude Code (Anthropic's AI coding assistant): used throughout. It wrote a
+  lot of the code in its current form (the simplified core, the checkpoint
+  kinds, recovery), fixed compile errors, merged our file layer
+  in, and wrote the tests, demo programs, screencast scripts and much of the
+  documentation. We decided the design and features (from our
+  presentation), directed the work, reviewed and tested the results, and
+  recorded the demos.
+
+  Most of the filesystem implementation is written by hand, discounting a few 
+  helper functions. All of duplication was written by hand.
+
+  References:
+    - btrfs documentation, https://btrfs.readthedocs.io/
+    - O. Rodeh, J. Bacik, C. Mason, "BTRFS: The Linux B-Tree Filesystem",
+      ACM Transactions on Storage, 2013
+    - snapper documentation, http://snapper.io/
+
+
+8. KNOWN BUGS AND LIMITATIONS
+--------------------------------------------------------------------------------
+
+1 -- Small fixed limits
+
+    4 MiB disk, 15 files, 64 KiB per file, 16 checkpoints. Chosen so each
+    table fits in one block.
+
+2 -- A full disk stops the program
+
+    When the disk is full the program stops with a message instead of
+    returning an error such as ENOSPC.
+
+3 -- Rollback does not close open descriptors
+
+    An open descriptor may refer to a file that no longer exists in the
+    restored version.
+
+4 -- Data blocks are not checksummed
+
+    A damaged tree node or data block is not detected; only the superblock
+    and the root/refcount tables are checked.
