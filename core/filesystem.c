@@ -1,4 +1,5 @@
 #include "filesystem.h"
+#include "duplication.h"
 #include <string.h>
 
 static FdTable g_fdt; // global fd table
@@ -114,7 +115,7 @@ int bfopen(Volume *v, const char *name, int flags) {
     g_fdt.slots[fd].inode_slot = inoslot;
     g_fdt.slots[fd].flags = flags;
     g_fdt.slots[fd].offset = (flags & BF_O_APPEND) ? it.entries[inoslot].size : 0;
-    g_fdt.slots[fd].fops = btrfs_fops;
+    g_fdt.slots[fd].fops = &btrfs_fops;
 
     return fd;
 }

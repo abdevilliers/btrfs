@@ -1,5 +1,6 @@
 #include "duplication.h"
 #include "fs.h"
+#include "filesystem.h"
 #include <string.h>
 
 int dup_copy_page(Volume *v, uint32_t from, uint32_t to)

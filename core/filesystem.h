@@ -73,15 +73,16 @@ struct FileOps {
     int32_t (*lseek)(int fd, int32_t offset, int whence);
     int (*close)(int fd);
 };
-
+typedef struct FileOps FileOps;
 struct FsFile {
     int used;
     Volume *vol; // the volume it belongs to
     uint32_t inode_slot; // where is its inode
     uint32_t offset;
     int flags; // access mode
-    struct FileOps *fops;
+    const FileOps *fops;
 };
+typedef struct FsFile FsFile;
 
 typedef struct {FsFile slots[MAXOPENFILES]; } FdTable;
 
@@ -95,7 +96,6 @@ int bfunlink(Volume *v, const char *name);
 int bfclose(int fd);
 int32_t bflseek(int fd, int32_t offset, int whence);
 int bfcreat(Volume *v, const char *name, uint32_t mode);
-
 
 
 #endif 
