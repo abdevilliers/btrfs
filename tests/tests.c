@@ -26,8 +26,8 @@ static void test_files(void)
     CHECK(fs_write(v, "a.txt", "hello", 5) == 1);
     CHECK(fs_write(v, "b.txt", "world", 5) == 1);
     CHECK(read_eq(&v->live, "a.txt", "hello"));
-    Inode ino;
-    CHECK(fs_lookup(&v->live, "b.txt", &ino) == 1 && ino.ino == 258 && ino.size == 5);
+    FsEntry ino;
+    CHECK(fs_lookup(&v->live, "b.txt", &ino) == 1 && ino.inode.ino == 258 && ino.inode.size == 5);
     CHECK(fs_write(v, "a.txt", "hello", 5) == 0);          /* unchanged: no write */
     CHECK(fs_write(v, "a.txt", "HELLO again", 11) == 1);
     CHECK(read_eq(&v->live, "a.txt", "HELLO again"));
@@ -40,7 +40,7 @@ static void test_files(void)
 
     CHECK(fs_delete(v, "b.txt") == 0);
     CHECK(fs_lookup(&v->live, "b.txt", NULL) == -1);
-    Inode list[MAX_FILES];
+    FsEntry list[MAXDENTRIES];
     CHECK(fs_list(&v->live, list) == 2);
     CHECK(vol_check(v) == 0);
     vol_free(v); disk_destroy(d);
@@ -56,7 +56,7 @@ static void test_checkpoints(void)
         snprintf(text, sizeof text, "version %d", i);
         fs_write(v, "notes.txt", text, (uint32_t)strlen(text));
         snprintf(name, sizeof name, "c%d", i);
-        CHECK(ckpt_create(v, name) == 0);
+        CHECK(ckpt_create(v, name) > 0);
     }
     fs_write(v, "notes.txt", "version 6", 9);
     CHECK(vol_check(v) == 0);
@@ -85,6 +85,323 @@ static void test_checkpoints(void)
     vol_free(v); disk_destroy(d);
 }
 
+
+static void test_posix(void)
+{
+    puts("posix api: open/write/lseek/read/rename/unlink");
+    Disk *d = ramdisk_create();
+    Volume *v = rec_format(d);
+    int fd = bfopen(v, "log", BF_O_RDWR | BF_O_CREAT);
+    CHECK(fd >= 0);
+    CHECK(bfwrite(fd, "hello world", 11) == 11);
+    CHECK(bflseek(fd, 6, BF_SEEK_SET) == 6);
+    CHECK(bfwrite(fd, "WORLD", 5) == 5);
+    CHECK(bflseek(fd, 0, BF_SEEK_SET) == 0);
+    char buf[32] = {0};
+    CHECK(bfread(fd, buf, sizeof buf) == 11 && strcmp(buf, "hello WORLD") == 0);
+    CHECK(bfclose(fd) == 0);
+
+    fd = bfopen(v, "log", BF_O_WRONLY | BF_O_APPEND);   /* append across a page */
+    static char chunk[BLOCK_SIZE];
+    memset(chunk, 'z', sizeof chunk);
+    CHECK(bfwrite(fd, chunk, sizeof chunk) == (long)sizeof chunk);
+    bfclose(fd);
+    FsEntry e;
+    CHECK(fs_lookup(&v->live, "log", &e) >= 0 && e.inode.size == 11 + BLOCK_SIZE);
+
+    CHECK(bfrename(v, "log", "log.old") == 0);
+    CHECK(fs_lookup(&v->live, "log", NULL) == -1 && fs_lookup(&v->live, "log.old", NULL) >= 0);
+    CHECK(bfopen(v, "missing", BF_O_RDONLY) == -1);
+    CHECK(bfunlink(v, "log.old") == 0 && fs_lookup(&v->live, "log.old", NULL) == -1);
+    CHECK(vol_check(v) == 0);
+    vol_free(v); disk_destroy(d);
+}
+
+static int ndiff, diff_kinds[3];
+static void count_diff(const char *f, int change, void *ctx) { (void)f; (void)ctx; ndiff++; diff_kinds[change]++; }
+
+static void test_checkpoint_kinds(void)
+{
+    puts("checkpoint kinds: manual, auto with retention, pre/post + undo, diff");
+    Disk *d = ramdisk_create();
+    Volume *v = rec_format(d);
+    fs_write(v, "a", "one", 3);
+    CHECK(ckpt_create(v, "base") > 0);
+    CHECK(ckpt_create(v, "base") == -1);              /* names are unique */
+    CHECK(ckpt_create(v, "42") == -1);                /* looks like an id */
+    CHECK(ckpt_create(v, "auto-9") == -1);            /* reserved prefix */
+
+    /* AUTO: keep only the newest 3 */
+    char t[8];
+    for (int i = 0; i < 6; i++) {
+        snprintf(t, sizeof t, "a%d", i);
+        fs_write(v, "a", t, (uint32_t)strlen(t));
+        CHECK(ckpt_auto(v, 3) > 0);
+    }
+    RootEntry l[MAX_CKPT];
+    int n = ckpt_list(v, l), autos = 0;
+    for (int i = 0; i < n; i++) autos += l[i].kind == CKPT_AUTO;
+    CHECK(autos == 3 && n == 4);
+    CHECK(l[0].kind == CKPT_AUTO && read_eq(&(CowTree){ d, v->alloc, l[0].root }, "a", "a5"));
+    CHECK(vol_check(v) == 0);
+
+    /* PRE / POST around an operation */
+    int pre = ckpt_pre(v);
+    fs_write(v, "a", "changed by op", 13);
+    fs_write(v, "new", "x", 1);
+    fs_write(v, "a", "op result", 9);
+    int post = ckpt_post(v, pre);
+    CHECK(pre > 0 && post > 0);
+    CHECK(ckpt_post(v, pre) == -1);                   /* already paired */
+    char pre_s[8], post_s[8];
+    snprintf(pre_s, sizeof pre_s, "%d", pre);
+    snprintf(post_s, sizeof post_s, "%d", post);
+    CHECK(ckpt_find(v, pre_s)->pair == (uint32_t)post);
+
+    ndiff = 0; memset(diff_kinds, 0, sizeof diff_kinds);
+    CHECK(ckpt_diff(v, pre_s, post_s, count_diff, NULL) == 2);
+    CHECK(diff_kinds[CKPT_ADDED] == 1 && diff_kinds[CKPT_MODIFIED] == 1);
+    CHECK(ckpt_diff(v, post_s, NULL, count_diff, NULL) == 0);   /* live == post */
+
+    CHECK(ckpt_undo(v, pre) == 0);
+    CHECK(read_eq(&v->live, "a", "a5") && fs_lookup(&v->live, "new", NULL) == -1);
+    CHECK(ckpt_undo(v, post) == -1);                  /* only a PRE can be undone to */
+
+    /* N back works across kinds: 1 back = post, 2 back = pre ... */
+    CHECK(ckpt_rollback_back(v, 1, 1) == 0 && read_eq(&v->live, "a", "op result"));
+    CHECK(ckpt_rollback(v, "base", 1) == 0 && read_eq(&v->live, "a", "one"));
+
+    CHECK(ckpt_delete(v, pre_s) == 0 && ckpt_find(v, post_s)->pair == 0);
+    CHECK(ckpt_delete_kind(v, CKPT_AUTO) == 3);
+    CHECK(vol_check(v) == 0);
+
+    rec_commit(v);                                    /* kinds survive a remount */
+    vol_free(v);
+    CHECK(rec_mount(d, &v) == 0);
+    n = ckpt_list(v, l);
+    CHECK(n == 2 && l[0].kind == CKPT_POST && l[1].kind == CKPT_MANUAL);
+    CHECK(vol_check(v) == 0);
+    vol_free(v); disk_destroy(d);
+}
+
+/* ---- thorough per-kind checkpoint tests ---- */
+static char idbuf[12];
+static const char *ids(int id) { snprintf(idbuf, sizeof idbuf, "%d", id); return idbuf; }
+static int count_kind(Volume *v, CkptKind k)
+{
+    RootEntry l[MAX_CKPT];
+    int n = ckpt_list(v, l), c = 0;
+    for (int i = 0; i < n; i++) c += l[i].kind == (uint32_t)k;
+    return c;
+}
+
+static void test_manual_ckpt(void)
+{
+    puts("manual checkpoints: isolation, names/ids, rollback-drop, table full");
+    Disk *d = ramdisk_create();
+    Volume *v = rec_format(d);
+    fs_write(v, "f", "orig", 4);
+    int id = ckpt_create(v, "m1");
+    CHECK(id == 1 && ckpt_find(v, "m1") == ckpt_find(v, "1"));
+    CHECK(ckpt_find(v, "m1")->kind == CKPT_MANUAL);
+
+    uint32_t used = alloc_used(v->alloc);
+    CHECK(ckpt_create(v, "m2") > 0);                 /* 0 blocks for a checkpoint */
+    CHECK(alloc_used(v->alloc) == used);
+
+    fs_write(v, "f", "changed", 7);                  /* live changes ... */
+    fs_delete(v, "f");
+    fs_write(v, "g", "new", 3);
+    CowTree t;                                       /* ... checkpoint does not */
+    CHECK(ckpt_read(v, "m1", &t) == 0 && read_eq(&t, "f", "orig"));
+    CHECK(fs_lookup(&t, "g", NULL) == -1);
+
+    CHECK(ckpt_create(v, "") == -1 && ckpt_create(v, "pre-1") == -1 && ckpt_create(v, "post-x") == -1);
+    CHECK(ckpt_create(v, "0123456789012345678901234567890123") == -1);   /* too long */
+    CHECK(ckpt_find(v, "nope") == NULL && ckpt_rollback(v, "nope", 1) == -1);
+
+    CHECK(ckpt_create(v, "m3") > 0);
+    CHECK(ckpt_rollback(v, "m1", 0) == 0);           /* drop newer m2, m3 */
+    CHECK(ckpt_find(v, "m2") == NULL && ckpt_find(v, "m3") == NULL && ckpt_find(v, "m1"));
+    CHECK(read_eq(&v->live, "f", "orig") && fs_lookup(&v->live, "g", NULL) == -1);
+    CHECK(vol_check(v) == 0);
+
+    char nm[8];                                      /* fill the table */
+    int made = 1;
+    for (int i = 0; i < MAX_CKPT + 3; i++) {
+        snprintf(nm, sizeof nm, "x%d", i);
+        if (ckpt_create(v, nm) > 0) made++;
+    }
+    CHECK(made == MAX_CKPT);
+    CHECK(ckpt_pre(v) == -1);                        /* full for other kinds too */
+    CHECK(ckpt_delete_kind(v, CKPT_MANUAL) == MAX_CKPT);
+    CHECK(vol_check(v) == 0);
+    vol_free(v); disk_destroy(d);
+}
+
+static void test_auto_ckpt(void)
+{
+    puts("auto checkpoints: retention, unlimited, table full, manual untouched");
+    Disk *d = ramdisk_create();
+    Volume *v = rec_format(d);
+    CHECK(ckpt_create(v, "keepme") > 0);
+    char t[8];
+    for (int i = 1; i <= 10; i++) {                  /* keep newest 3 */
+        snprintf(t, sizeof t, "v%d", i);
+        fs_write(v, "f", t, (uint32_t)strlen(t));
+        CHECK(ckpt_auto(v, 3) > 0);
+        CHECK(count_kind(v, CKPT_AUTO) == (i < 3 ? i : 3));
+        CHECK(vol_check(v) == 0);
+    }
+    RootEntry l[MAX_CKPT];
+    int n = ckpt_list(v, l);
+    CHECK(n == 4 && ckpt_find(v, "keepme"));         /* manual survived */
+    CowTree c;                                       /* newest three: v10 v9 v8 */
+    for (int i = 0; i < 3; i++) {
+        snprintf(t, sizeof t, "v%d", 10 - i);
+        c = vol_tree(v, l[i].root);
+        CHECK(l[i].kind == CKPT_AUTO && read_eq(&c, "f", t));
+        snprintf(t, sizeof t, "auto-%u", l[i].id);
+        CHECK(strcmp(l[i].name, t) == 0);
+    }
+    CHECK(ckpt_delete_kind(v, CKPT_AUTO) == 3);
+
+    for (int i = 0; i < MAX_CKPT + 5; i++)           /* keep = 0: no limit, */
+        CHECK(ckpt_auto(v, 0) > 0);                  /* but table full -> oldest auto goes */
+    CHECK(count_kind(v, CKPT_AUTO) == MAX_CKPT - 1 && ckpt_find(v, "keepme"));
+    CHECK(vol_check(v) == 0);
+
+    ckpt_delete_kind(v, CKPT_AUTO);                  /* full of manual: auto fails */
+    for (int i = 0; i < MAX_CKPT - 1; i++) { snprintf(t, sizeof t, "k%d", i); ckpt_create(v, t); }
+    CHECK(ckpt_auto(v, 2) == -1);
+    vol_free(v); disk_destroy(d);
+}
+
+static void test_prepost_ckpt(void)
+{
+    puts("pre/post checkpoints: pairing, diff kinds, undo, unlink on delete, nesting");
+    Disk *d = ramdisk_create();
+    Volume *v = rec_format(d);
+    fs_write(v, "keep", "same", 4);
+    fs_write(v, "edit", "before", 6);
+    fs_write(v, "gone", "bye", 3);
+
+    int pre = ckpt_pre(v);
+    CHECK(pre > 0 && ckpt_find(v, ids(pre))->kind == CKPT_PRE);
+    char pres[12]; strcpy(pres, ids(pre));
+    CHECK(strncmp(ckpt_find(v, pres)->name, "pre-", 4) == 0);
+
+    fs_write(v, "edit", "after", 5);
+    fs_delete(v, "gone");
+    fs_write(v, "born", "hi", 2);
+    fs_write(v, "keep", "same", 4);                  /* rewrite, identical bytes */
+
+    /* nested pair inside the first */
+    int pre2 = ckpt_pre(v);
+    fs_write(v, "born", "hi there", 8);
+    int post2 = ckpt_post(v, pre2);
+    CHECK(post2 > 0);
+
+    int post = ckpt_post(v, pre);
+    char posts[12]; strcpy(posts, ids(post));
+    CHECK(post > 0 && ckpt_find(v, posts)->kind == CKPT_POST);
+    CHECK(ckpt_find(v, posts)->pair == (uint32_t)pre && ckpt_find(v, pres)->pair == (uint32_t)post);
+    CHECK(ckpt_post(v, pre) == -1);                  /* already paired */
+    CHECK(ckpt_post(v, post) == -1);                 /* a post is not a pre */
+    CHECK(ckpt_post(v, 999) == -1);
+
+    ndiff = 0; memset(diff_kinds, 0, sizeof diff_kinds);
+    CHECK(ckpt_diff(v, pres, posts, count_diff, NULL) == 3);
+    CHECK(diff_kinds[CKPT_ADDED] == 1 && diff_kinds[CKPT_REMOVED] == 1 && diff_kinds[CKPT_MODIFIED] == 1);
+    ndiff = 0; memset(diff_kinds, 0, sizeof diff_kinds);
+    CHECK(ckpt_diff(v, posts, pres, count_diff, NULL) == 3);   /* reversed */
+    CHECK(diff_kinds[CKPT_ADDED] == 1 && diff_kinds[CKPT_REMOVED] == 1);
+    CHECK(ckpt_diff(v, pres, pres, count_diff, NULL) == 0);
+    CHECK(ckpt_diff(v, "nope", NULL, count_diff, NULL) == -1);
+
+    CHECK(ckpt_undo(v, post) == -1 && ckpt_undo(v, 999) == -1);
+    CHECK(ckpt_undo(v, pre) == 0);
+    CHECK(read_eq(&v->live, "edit", "before") && read_eq(&v->live, "gone", "bye"));
+    CHECK(fs_lookup(&v->live, "born", NULL) == -1);
+    CHECK(ckpt_find(v, posts) != NULL);              /* undo keeps the post */
+    CHECK(ckpt_rollback(v, posts, 1) == 0 && read_eq(&v->live, "born", "hi there")); /* redo */
+
+    CHECK(ckpt_delete(v, posts) == 0 && ckpt_find(v, pres)->pair == 0);
+    CHECK(ckpt_post(v, pre) > 0);                    /* unpaired again: re-pair */
+    CHECK(vol_check(v) == 0);
+    vol_free(v); disk_destroy(d);
+}
+
+static void test_rollback_n_mixed(void)
+{
+    puts("rollback N back across mixed kinds, every N, forward again");
+    Disk *d = ramdisk_create();
+    Volume *v = rec_format(d);
+    const char *want[8];
+    char vals[8][8];
+    /* create: manual, auto, pre, post, manual, auto  (content v1..v6) */
+    for (int i = 0; i < 6; i++) {
+        snprintf(vals[i], sizeof vals[i], "v%d", i + 1);
+        fs_write(v, "f", vals[i], 2);
+        int pre = 0;
+        switch (i) {
+        case 0: ckpt_create(v, "m-a"); break;
+        case 1: ckpt_auto(v, 0); break;
+        case 2: pre = ckpt_pre(v); (void)pre; break;
+        case 3: ckpt_post(v, 3); break;
+        case 4: ckpt_create(v, "m-b"); break;
+        case 5: ckpt_auto(v, 0); break;
+        }
+        want[5 - i] = vals[i];                       /* N back = want[N-1] */
+    }
+    fs_write(v, "f", "live", 4);
+    for (int n = 1; n <= 6; n++) {                   /* every N, in any order */
+        CHECK(ckpt_rollback_back(v, n, 1) == 0);
+        CHECK(read_eq(&v->live, "f", want[n - 1]));
+        CHECK(vol_check(v) == 0);
+    }
+    for (int n = 6; n >= 1; n--) {
+        CHECK(ckpt_rollback_back(v, n, 1) == 0 && read_eq(&v->live, "f", want[n - 1]));
+    }
+    CHECK(ckpt_rollback_back(v, 0, 1) == -1 && ckpt_rollback_back(v, 7, 1) == -1);
+    CHECK(ckpt_rollback_back(v, 4, 0) == 0);         /* drop the 3 newer */
+    RootEntry l[MAX_CKPT];
+    CHECK(ckpt_list(v, l) == 3 && read_eq(&v->live, "f", "v3"));
+    CHECK(ckpt_find(v, "3")->pair == 0);             /* its post was dropped: unlinked */
+    CHECK(vol_check(v) == 0);
+    vol_free(v); disk_destroy(d);
+}
+
+static void test_ckpt_persistence(void)
+{
+    puts("all kinds survive commit + crash + mount; uncommitted ones vanish");
+    Disk *d = ramdisk_create();
+    Volume *v = rec_format(d);
+    fs_write(v, "f", "c0", 2);
+    ckpt_create(v, "man");
+    ckpt_auto(v, 2);
+    int pre = ckpt_pre(v);
+    fs_write(v, "f", "c1", 2);
+    int post = ckpt_post(v, pre);
+    rec_commit(v);
+
+    ckpt_create(v, "uncommitted");                   /* lost in the crash */
+    ckpt_delete(v, "man");                           /* undone by the crash */
+    fs_write(v, "f", "lost", 4);
+    vol_free(v);
+
+    CHECK(rec_mount(d, &v) == 0);
+    CHECK(ckpt_find(v, "man") && !ckpt_find(v, "uncommitted"));
+    CHECK(count_kind(v, CKPT_AUTO) == 1);
+    char pres[12]; strcpy(pres, ids(pre));
+    CHECK(ckpt_find(v, pres)->pair == (uint32_t)post);
+    CHECK(read_eq(&v->live, "f", "c1"));
+    CHECK(ckpt_undo(v, pre) == 0 && read_eq(&v->live, "f", "c0"));
+    CHECK(ckpt_create(v, "after") == post + 1);      /* ids continue after a remount */
+    CHECK(vol_check(v) == 0);
+    vol_free(v); disk_destroy(d);
+}
+
 static void test_duplication(void)
 {
     puts("duplication: reflink copy shares blocks, splits on write");
@@ -102,7 +419,7 @@ static void test_duplication(void)
     CHECK(read_eq(&v->live, "b", "changed"));
     CHECK(vol_check(v) == 0);
 
-    ckpt_create(v, "snap");                         /* works with checkpoints */
+    CHECK(ckpt_create(v, "snap") > 0);              /* works with checkpoints */
     dup_copy_file(v, "a", "c");
     fs_delete(v, "a");
     CHECK(read_eq(&v->live, "c", "original data"));
@@ -116,7 +433,7 @@ static void test_recovery(void)
     Disk *d = ramdisk_create();
     Volume *v = rec_format(d);
     fs_write(v, "keep", "committed", 9);
-    ckpt_create(v, "cp");
+    CHECK(ckpt_create(v, "cp") > 0);
     rec_commit(v);
     uint64_t gen = v->generation;
 
@@ -168,7 +485,14 @@ static void test_recovery(void)
 int main(void)
 {
     test_files();
+    test_posix();
     test_checkpoints();
+    test_checkpoint_kinds();
+    test_manual_ckpt();
+    test_auto_ckpt();
+    test_prepost_ckpt();
+    test_rollback_n_mixed();
+    test_ckpt_persistence();
     test_duplication();
     test_recovery();
     if (failures) { printf("%d check(s) FAILED\n", failures); return 1; }

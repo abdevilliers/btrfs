@@ -12,6 +12,7 @@
 static Disk *disk;
 static Volume *v;
 static const char *path;
+static int auto_keep;          /* > 0: take an AUTO checkpoint on every commit */
 
 static void help(void)
 {
@@ -19,19 +20,28 @@ static void help(void)
     "files\n"
     "  ls                          list files (inode, size, name)\n"
     "  write <file> <text...>      create/overwrite a file with text\n"
+    "  append <file> <text...>     append text (bfopen O_APPEND + bfwrite)\n"
+    "  mv <old> <new>              rename a file (bfrename)\n"
     "  fill <file> <kb> <char>     write a <kb> KiB file of one character\n"
     "  cat <file>                  print a file\n"
     "  rm <file>                   delete a file\n"
     "  blocks <file>               show each page's block and refcount\n"
-    "checkpointing\n"
-    "  checkpoint <name>           take a checkpoint (0 blocks copied)\n"
+    "checkpointing   (<ckpt> = a name or an id)\n"
+    "  checkpoint <name>           MANUAL checkpoint (0 blocks copied)\n"
+    "  auto <keep>                 AUTO checkpoint on every commit, keep newest <keep>\n"
+    "  auto off                    stop taking AUTO checkpoints\n"
+    "  pre                         PRE checkpoint before an operation (prints id)\n"
+    "  post <pre-id>               POST checkpoint after it, linked to the PRE\n"
+    "  undo <pre-id>               roll back to the PRE of a pre/post pair\n"
+    "  diff <ckpt> [<ckpt>]        files changed between checkpoints (or vs live)\n"
     "  checkpoints                 list checkpoints, newest = 1 back\n"
     "  rollback <N>                roll back to the checkpoint N back\n"
     "  rollback-to <name>          roll back to a named checkpoint\n"
     "  rollback-drop <N>           roll back N and delete newer checkpoints\n"
     "  ckpt-ls <name>              list files inside a checkpoint\n"
     "  ckpt-cat <name> <file>      print a file as it was in a checkpoint\n"
-    "  ckpt-rm <name>              delete a checkpoint\n"
+    "  ckpt-rm <ckpt>              delete a checkpoint\n"
+    "  ckpt-rm-kind <kind>         delete all manual/auto/pre/post checkpoints\n"
     "duplication\n"
     "  cp <src> <dst>              reflink copy: shares data blocks\n"
     "recovery\n"
@@ -58,11 +68,11 @@ static void info(void)
 
 static void ls_tree(const CowTree *t)
 {
-    Inode list[MAX_FILES];
+    FsEntry list[MAXDENTRIES];
     int n = fs_list(t, list);
     if (!n) puts("(empty)");
     for (int i = 0; i < n; i++)
-        printf("  ino %u  %6u B  %s\n", list[i].ino, list[i].size, list[i].name);
+        printf("  ino %u  %6u B  %s\n", list[i].inode.ino, list[i].inode.size, list[i].name);
 }
 
 static void cat_tree(const CowTree *t, const char *name)
@@ -77,10 +87,10 @@ static void cat_tree(const CowTree *t, const char *name)
 
 static void show_blocks(const char *name)
 {
-    Inode ino;
+    FsEntry ino;
     int slot = fs_lookup(&v->live, name, &ino);
     if (slot < 0) { printf("no such file: %s\n", name); return; }
-    printf("%s (ino %u, %u bytes)\n", ino.name, ino.ino, ino.size);
+    printf("%s (ino %u, %u bytes)\n", ino.name, ino.inode.ino, ino.inode.size);
     for (int k = 0; k < PAGES_PER_FILE; k++) {
         uint32_t b = cowtree_get(&v->live, fs_data_page(slot, k));
         if (b) printf("  page %2d -> block %4u   refs %u%s\n", k, b,
@@ -93,10 +103,30 @@ static void list_ckpts(void)
     RootEntry l[MAX_CKPT];
     int n = ckpt_list(v, l);
     if (!n) { puts("(no checkpoints)"); return; }
-    puts("  back  id  gen  root  name");
-    for (int i = 0; i < n; i++)
-        printf("  %4d  %2u  %3llu  %4u  %s\n", i + 1, l[i].id,
-               (unsigned long long)l[i].generation, l[i].root, l[i].name);
+    puts("  back  id  kind    gen  name          pair");
+    for (int i = 0; i < n; i++) {
+        printf("  %4d  %2u  %-6s  %3llu  %-12s", i + 1, l[i].id, ckpt_kind_name(l[i].kind),
+               (unsigned long long)l[i].generation, l[i].name);
+        if (l[i].pair) printf("  %s %u", l[i].kind == CKPT_PRE ? "-> post" : "<- pre", l[i].pair);
+        putchar('\n');
+    }
+}
+
+static void print_diff(const char *file, int change, void *ctx)
+{
+    (void)ctx;
+    static const char *what[] = { "+ added   ", "- removed ", "~ modified" };
+    printf("  %s %s\n", what[change], file);
+}
+
+static void do_commit(void)
+{
+    if (auto_keep > 0) {
+        int id = ckpt_auto(v, auto_keep);
+        if (id > 0) printf("AUTO checkpoint %d taken\n", id);
+    }
+    rec_commit(v);
+    printf("committed generation %llu\n", (unsigned long long)v->generation);
 }
 
 static void mount_or_format(void)
@@ -155,7 +185,7 @@ int main(int argc, char **argv)
         else if (!strcmp(cmd, "blocks") && a1) show_blocks(a1);
         else if (!strcmp(cmd, "checkpoint") && a1) {
             unsigned long before = disk->writes;
-            if (ckpt_create(v, a1)) puts("failed (exists, bad name, or 16 already)");
+            if (ckpt_create(v, a1) < 0) puts("failed (exists, numeric/reserved name, or 16 already)");
             else printf("checkpoint '%s' created (%lu blocks copied)\n", a1, disk->writes - before);
         }
         else if (!strcmp(cmd, "checkpoints")) list_ckpts();
@@ -165,7 +195,7 @@ int main(int argc, char **argv)
         }
         else if (!strcmp(cmd, "rollback-drop") && a1) {
             if (ckpt_rollback_back(v, atoi(a1), 0)) puts("no such checkpoint");
-            else printf("rolled back %d checkpoint(s), newer ones deleted\n", atoi(a1));
+            else printf("live filesystem is now checkpoint %d back; newer checkpoints deleted\n", atoi(a1));
         }
         else if (!strcmp(cmd, "rollback-to") && a1)
             puts(ckpt_rollback(v, a1, 1) ? "no such checkpoint" : "rolled back");
@@ -178,16 +208,56 @@ int main(int argc, char **argv)
             if (ckpt_read(v, a1, &t)) puts("no such checkpoint"); else cat_tree(&t, a2);
         }
         else if (!strcmp(cmd, "ckpt-rm") && a1) puts(ckpt_delete(v, a1) ? "no such checkpoint" : "deleted");
+        else if (!strcmp(cmd, "ckpt-rm-kind") && a1) {
+            int k = -1;
+            for (int i = 0; i < 4; i++) if (!strcmp(a1, ckpt_kind_name((uint32_t)i))) k = i;
+            if (k < 0) puts("kind is manual, auto, pre or post");
+            else printf("deleted %d %s checkpoint(s)\n", ckpt_delete_kind(v, (CkptKind)k), a1);
+        }
+        else if (!strcmp(cmd, "auto") && a1) {
+            auto_keep = strcmp(a1, "off") ? atoi(a1) : 0;
+            if (auto_keep > 0) printf("AUTO checkpoint on every commit, keeping the newest %d\n", auto_keep);
+            else puts("AUTO checkpoints off");
+        }
+        else if (!strcmp(cmd, "pre")) {
+            int id = ckpt_pre(v);
+            if (id < 0) puts("checkpoint table full");
+            else printf("PRE checkpoint %d taken; run your operation, then `post %d`\n", id, id);
+        }
+        else if (!strcmp(cmd, "post") && a1) {
+            int id = ckpt_post(v, atoi(a1));
+            if (id < 0) puts("no unpaired PRE checkpoint with that id");
+            else printf("POST checkpoint %d taken (pair %s..%d). changes:\n", id, a1, id);
+            if (id > 0) {
+                char post_s[12];
+                snprintf(post_s, sizeof post_s, "%d", id);
+                if (ckpt_diff(v, a1, post_s, print_diff, NULL) == 0) puts("  (none)");
+            }
+        }
+        else if (!strcmp(cmd, "undo") && a1)
+            puts(ckpt_undo(v, atoi(a1)) ? "no PRE checkpoint with that id" : "operation undone (live = PRE checkpoint)");
+        else if (!strcmp(cmd, "diff") && a1) {
+            int n = ckpt_diff(v, a1, a2 ? strtok(a2, " ") : NULL, print_diff, NULL);
+            if (n < 0) puts("no such checkpoint");
+            else if (n == 0) puts("  (no differences)");
+        }
+        else if (!strcmp(cmd, "append") && a1) {
+            const char *text = rest ? rest : "";
+            int fd = bfopen(v, a1, BF_O_WRONLY | BF_O_CREAT | BF_O_APPEND);
+            if (fd < 0) { puts("append failed"); continue; }
+            long n = (long)bfwrite(fd, text, strlen(text));
+            bfclose(fd);
+            printf("appended %ld byte(s) to %s\n", n, a1);
+        }
+        else if (!strcmp(cmd, "mv") && a1 && a2)
+            puts(bfrename(v, a1, strtok(a2, " ")) ? "rename failed" : "renamed");
         else if (!strcmp(cmd, "cp") && a1 && a2) {
             unsigned long before = alloc_used(v->alloc);
             if (dup_copy_file(v, a1, a2)) puts("copy failed");
             else printf("reflinked %s -> %s (0 data blocks copied, %ld new metadata blocks)\n", a1, a2,
                         (long)alloc_used(v->alloc) - (long)before);
         }
-        else if (!strcmp(cmd, "commit")) {
-            rec_commit(v);
-            printf("committed generation %llu\n", (unsigned long long)v->generation);
-        }
+        else if (!strcmp(cmd, "commit")) do_commit();
         else if (!strcmp(cmd, "crash")) { puts("*** simulated crash: nothing since the last commit is saved ***"); exit(0); }
         else if (!strcmp(cmd, "corrupt-sb")) {
             uint8_t junk[BLOCK_SIZE];
@@ -209,8 +279,8 @@ int main(int argc, char **argv)
         else if (!strcmp(cmd, "exit") || !strcmp(cmd, "quit")) break;
         else puts("unknown command or missing argument (try `help`)");
     }
-    rec_commit(v);
-    printf("committed generation %llu, bye\n", (unsigned long long)v->generation);
+    do_commit();
+    puts("bye");
     vol_free(v);
     disk_destroy(disk);
     return 0;

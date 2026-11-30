@@ -11,12 +11,15 @@ INC     := -Icore -Ifeatures/checkpoint -Ifeatures/duplication -Ifeatures/recove
 SRC     := $(wildcard core/*.c) $(wildcard features/*/*.c)
 HDR     := $(wildcard core/*.h) $(wildcard features/*/*.h)
 
-all: build/tests build/demo build/btrfs-shell
+all: build/tests build/demo build/demo-checkpoints build/btrfs-shell
 
 build/tests: tests/tests.c $(SRC) $(HDR) | build
 	$(CC) $(CFLAGS) $(INC) -o $@ $(SRC) $<
 
 build/demo: demo/demo.c $(SRC) $(HDR) | build
+	$(CC) $(CFLAGS) $(INC) -o $@ $(SRC) $<
+
+build/demo-checkpoints: demo/demo_checkpoints.c $(SRC) $(HDR) | build
 	$(CC) $(CFLAGS) $(INC) -o $@ $(SRC) $<
 
 build/btrfs-shell: tools/btrfs-shell.c $(SRC) $(HDR) | build
@@ -25,11 +28,13 @@ build/btrfs-shell: tools/btrfs-shell.c $(SRC) $(HDR) | build
 build:
 	mkdir -p build
 
-test: build/tests
+test: build/tests build/btrfs-shell
 	./build/tests
+	./tests/shell_test.sh
 
-demo: build/demo
+demo: build/demo build/demo-checkpoints
 	./build/demo
+	./build/demo-checkpoints all
 
 shell: build/btrfs-shell
 	./build/btrfs-shell disk.img

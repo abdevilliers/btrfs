@@ -19,15 +19,22 @@ static void step(const char *title)
 
 static void show(const CowTree *t, const char *label)
 {
-    Inode l[MAX_FILES];
+    FsEntry l[MAXDENTRIES];
     int n = fs_list(t, l);
     printf("  %s:\n", label);
     for (int i = 0; i < n; i++) {
-        char buf[64] = {0};
+        char buf[40] = {0};
         fs_read(t, l[i].name, buf, sizeof buf - 1);
-        printf("    ino %u  %-10s %4u B  \"%s\"\n", l[i].ino, l[i].name, l[i].size, buf);
+        printf("    ino %u  %-10s %5u B  \"%s\"\n", l[i].inode.ino, l[i].name, l[i].inode.size, buf);
     }
     if (!n) puts("    (empty)");
+}
+
+static void print_change(const char *file, int change, void *ctx)
+{
+    (void)ctx;
+    static const char *what[] = { "+ added   ", "- removed ", "~ modified" };
+    printf("    %s %s\n", what[change], file);
 }
 
 static void write_file(const char *name, const char *text)
@@ -48,9 +55,19 @@ int main(int argc, char **argv)
     printf("  superblock at block %u, mirror at block %u, generation %llu\n",
            SB_PRIMARY, SB_MIRROR, (unsigned long long)v->generation);
 
-    step("2. Files and inodes (write / read)");
+    step("2. Files: POSIX-style API (open / write / lseek / read / rename)");
+    int fd = bfopen(v, "draft", BF_O_RDWR | BF_O_CREAT);
+    bfwrite(fd, "hello world", 11);
+    bflseek(fd, 6, BF_SEEK_SET);
+    bfwrite(fd, "btrfs", 5);
+    bflseek(fd, 0, BF_SEEK_SET);
+    char rb[32] = {0};
+    bfread(fd, rb, sizeof rb - 1);
+    bfclose(fd);
+    printf("  open, write \"hello world\", lseek 6, write \"btrfs\", read -> \"%s\"\n", rb);
+    bfrename(v, "draft", "todo.txt");
+    puts("  rename draft -> todo.txt (only the dentry changes, the inode stays)");
     write_file("notes.txt", "version 1");
-    write_file("todo.txt", "buy milk");
     show(&v->live, "live filesystem");
 
     step("3. Checkpoints: one per version");
@@ -79,6 +96,33 @@ int main(int argc, char **argv)
     puts("  newer checkpoints are kept, so we can roll forward to c4 too:");
     ckpt_rollback(v, "c4", 1);
     show(&v->live, "live after rollback to c4");
+    printf("  vol_check() = %d\n", vol_check(v));
+
+    step("4b. Kinds of checkpoint: manual, auto, pre/post");
+    ckpt_delete_kind(v, CKPT_MANUAL);
+    puts("  (deleted the manual checkpoints c1..c4)");
+    for (int i = 1; i <= 4; i++) {
+        snprintf(text, sizeof text, "auto %d", i);
+        fs_write(v, "notes.txt", text, (uint32_t)strlen(text));
+        int id = ckpt_auto(v, 2);
+        printf("  write \"%s\" + AUTO checkpoint %d (retention: keep newest 2)\n", text, id);
+    }
+    int pre = ckpt_pre(v);
+    printf("  PRE checkpoint %d, then a risky operation:\n", pre);
+    write_file("notes.txt", "rewritten by the operation");
+    write_file("tmp.log", "scratch");
+    fs_delete(v, "todo.txt");
+    int post = ckpt_post(v, pre);
+    printf("  POST checkpoint %d. what the operation changed:\n", post);
+    char ps[12], qs[12];
+    snprintf(ps, sizeof ps, "%d", pre);
+    snprintf(qs, sizeof qs, "%d", post);
+    ckpt_diff(v, ps, qs, print_change, NULL);
+    n = ckpt_list(v, l);
+    for (int i = 0; i < n; i++)
+        printf("  %d back: id %u %-6s %s\n", i + 1, l[i].id, ckpt_kind_name(l[i].kind), l[i].name);
+    ckpt_undo(v, pre);
+    show(&v->live, "live after undo (= PRE)");
     printf("  vol_check() = %d\n", vol_check(v));
 
     step("5. Duplication: reflink copy shares data blocks");

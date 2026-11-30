@@ -63,6 +63,9 @@ typedef struct {Dentry entries[MAXDENTRIES];} DentryTable;
 
 // Fops
 
+typedef struct FileOps FileOps;
+typedef struct FsFile FsFile;
+
 struct FileOps {
     int (*open)(Volume *v, const char *name, int flags);
     int (*creat)(Volume *v, const char *name, uint32_t mode);
@@ -97,5 +100,10 @@ int bfclose(int fd);
 int32_t bflseek(int fd, int32_t offset, int whence);
 int bfcreat(Volume *v, const char *name, uint32_t mode);
 
+// layout helpers: work on ANY tree (live or checkpoint), used by fs.h,
+// checkpoint and duplication
+page_t fs_file_page(uint32_t inode_slot, uint32_t k);
+void   fs_load_inodes(const CowTree *t, InodeTable *it);
+void   fs_load_dentries(const CowTree *t, DentryTable *dt);
 
 #endif 

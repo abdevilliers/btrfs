@@ -5,15 +5,24 @@
 static FdTable g_fdt; // global fd table
 extern const FileOps btrfs_fops;
 
-static page_t file_page(uint32_t inode_slot, uint32_t k) {
+page_t fs_file_page(uint32_t inode_slot, uint32_t k) {
     return (DATA_PAGE + inode_slot * PAGEPERFILE + k);
 }
+#define file_page fs_file_page
 
-static void load_inodes(Volume *v, InodeTable *it) {
+void fs_load_inodes(const CowTree *t, InodeTable *it) {
     uint8_t buf[BLOCK_SIZE] = {0};
-    vol_read_page(&v->live, INODE_PAGE, buf);
+    vol_read_page(t, INODE_PAGE, buf);
     memcpy(it, buf, sizeof(*it));
 }
+
+void fs_load_dentries(const CowTree *t, DentryTable *dt) {
+    uint8_t buf[BLOCK_SIZE] = {0};
+    vol_read_page(t, DENTRY_PAGE, buf);
+    memcpy(dt, buf, sizeof(*dt));
+}
+
+static void load_inodes(Volume *v, InodeTable *it) { fs_load_inodes(&v->live, it); }
 
 static void save_inodes(Volume *v, const InodeTable *it) {
     uint8_t buf[BLOCK_SIZE] = {0};
@@ -21,10 +30,12 @@ static void save_inodes(Volume *v, const InodeTable *it) {
     vol_write_page(v, INODE_PAGE, buf);
 }
 
-static void load_dentries(Volume *v, DentryTable *dt) {
-    uint8_t buf[BLOCK_SIZE] = {0};
-    vol_read_page(&v->live, DENTRY_PAGE, buf);
-    memcpy(dt, buf, sizeof(*dt));
+static void load_dentries(Volume *v, DentryTable *dt) { fs_load_dentries(&v->live, dt); }
+
+// clear a file page; skip pages that are already empty so we don't build
+// tree nodes just to store a 0
+static void clear_page(Volume *v, page_t page) {
+    if (cowtree_get(&v->live, page)) cowtree_set(&v->live, page, 0);
 }
 
 static void save_dentries(Volume *v, const DentryTable *dt) {
@@ -102,7 +113,7 @@ int bfopen(Volume *v, const char *name, int flags) {
         if (flags & BF_O_TRUNC) {
             it.entries[inoslot].size = 0;
             for (int k = 0; k < PAGEPERFILE; k++)
-                cowtree_set(&v->live, file_page(inoslot, k), 0);
+                clear_page(v, file_page(inoslot, k));
             save_inodes(v, &it);
         }
     }
@@ -220,9 +231,12 @@ ssize_t bfwrite(int fd, const void *buf, size_t count) {
         if(chunk > count - done) chunk = count - done; // clamping the chunk size
         // read pagebuf just so that the partial page doesnt wipe out untouched bytes
         vol_read_page(&f->vol->live, file_page(f->inode_slot, k), pagebuf);
-        memcpy(pagebuf + page_off, in + done, chunk);
-        // now write the the page into the location
-        vol_write_page(f->vol, file_page(f->inode_slot, k), pagebuf);
+        if(memcmp(pagebuf + page_off, in + done, chunk) != 0 ||
+           !cowtree_get(&f->vol->live, file_page(f->inode_slot, k))) {
+            memcpy(pagebuf + page_off, in + done, chunk);
+            // now write the the page into the location (copy-on-write: new block)
+            vol_write_page(f->vol, file_page(f->inode_slot, k), pagebuf);
+        }
 
         f->offset += (uint32_t)chunk;
         done += chunk;
@@ -261,7 +275,7 @@ int bfunlink(Volume *v, const char *name) {
     if(it.entries[inoslot].nlink == 0) {
         int k;
         for(k = 0; k < PAGEPERFILE; k++) {
-            cowtree_set(&v->live, file_page(inoslot, k), 0);
+            clear_page(v, file_page(inoslot, k));
         }
         // zeroes everything, which also sets type = INODE_FREE (0)
         memset(&it.entries[inoslot], 0, sizeof(it.entries[inoslot]));

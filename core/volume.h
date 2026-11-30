@@ -31,10 +31,12 @@
 // One entry per checkpoint. It holds one reference to its tree's root. 
 typedef struct {
     uint32_t used;
-    uint32_t id;           
+    uint32_t id;           // creation order: 1, 2, 3 ...
     uint32_t root;         // root block
+    uint32_t kind;         // manual / auto / pre / post (see checkpoint.h)
+    uint64_t generation;   // commit number when it was taken
+    uint32_t pair;         // pre <-> post partner id, 0 = none
     uint32_t pad;
-    uint64_t generation;   // commit number
     char     name[CKPT_NAME];
 } RootEntry;
 

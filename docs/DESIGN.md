@@ -60,8 +60,10 @@ shared block and frees exactly what only that tree used.
 
 ```c
 typedef struct {
-    uint32_t used, id, root, pad;
+    uint32_t used, id, root;
+    uint32_t kind;                   /* manual / auto / pre / post */
     uint64_t generation;
+    uint32_t pair, pad;              /* pre <-> post partner id */
     char     name[32];
 } RootEntry;                         /* one checkpoint */
 
@@ -78,50 +80,94 @@ typedef struct {
 trees, counting each pointer once per *distinct* parent node, and compares
 with `refs[]`.
 
-## 5. Inodes and files (`core/fs.h`)
+## 5. Inodes and files (`core/filesystem.h`, `core/fs.h`)
 
 ```c
-typedef struct { uint32_t used, ino, size; char name[20]; } Inode;  /* 32 B */
+typedef struct { uint32_t ino, type, size, nlink, mode; } Inode;   /* type: free/file/dir */
+typedef struct { uint32_t used, inode_slot; char name[24]; } Dentry;
 ```
 
-Page 0 of every tree is the inode table (also the flat directory). File in
-slot `i` stores page `k` at tree page `1 + 16*i + k`. Inode numbers start at
-257 as in btrfs.
+Layout of every tree: page 0 is the inode table (15 inodes), page 1 the
+dentry table (32 names → inode slot, one flat directory), and the file in
+inode slot `i` stores page `k` at tree page `2 + 16*i + k`. Inode numbers
+start at 257 as in btrfs. Names live in dentries, not inodes, so a rename
+only rewrites the dentry page.
 
-- `fs_write(v, name, data, len)` — creates the inode if needed, writes each
-  4 KiB page **only if its contents changed**, clears pages past the new
-  end, updates the size in the inode table (which is itself a COW write).
-- `fs_read(tree, name, buf, cap)` — works on *any* tree, so the same code
-  reads the live filesystem or a checkpoint.
-- `fs_delete` — clears every page of the file and the inode.
+`filesystem.h` is a POSIX-style API on the live tree, with a global file
+descriptor table and a `FileOps` method table:
 
-Read path: superblock → live root → page 0 (inode table) → inode → data
-pages → blocks (mirrors btrfs: superblock → root tree → FS tree → DIR_ITEM →
-INODE_ITEM → EXTENT_DATA → disk).
+| call | behaviour |
+|---|---|
+| `bfopen(v, name, flags)` | `BF_O_RDONLY/WRONLY/RDWR`, `BF_O_CREAT`, `BF_O_TRUNC`, `BF_O_APPEND` |
+| `bfread / bfwrite(fd, buf, n)` | at the fd's offset, page by page; a page whose bytes do not change is not rewritten, so it stays shared with checkpoints |
+| `bflseek(fd, off, whence)` | `BF_SEEK_SET/CUR/END` |
+| `bfrename(v, old, new)` | replaces `new` if it exists |
+| `bfunlink(v, name)` | drops the dentry; frees data when `nlink` reaches 0 |
+
+`fs.h` adds whole-file helpers that take a `CowTree`, so the same code
+reads the live filesystem or any checkpoint: `fs_lookup`, `fs_list`,
+`fs_read`, plus `fs_write` (replace a whole file, skipping unchanged pages)
+used by the shell, demo and duplication.
+
+Read path: superblock → live root → page 1 (dentry) → page 0 (inode) →
+data pages → blocks (mirrors btrfs: superblock → root tree → FS tree →
+DIR_ITEM → INODE_ITEM → EXTENT_DATA → disk).
 
 ## 6. Checkpointing (`features/checkpoint`)
 
+### One primitive
+
+Every kind of checkpoint is made by the same internal `take()`:
+
+```
+take(kind, name, pair):
+    entry = free root-table slot
+    entry.root = live.root;  refs[live.root]++      # 0 blocks copied
+    entry.id = next_id++;    entry.generation = last commit
+```
+
+### Kinds
+
+| kind | API | purpose | lifetime |
+|---|---|---|---|
+| MANUAL | `ckpt_create(v, name)` | a user-chosen point ("before-refactor") | until deleted |
+| AUTO | `ckpt_auto(v, keep)` | periodic safety net; the shell takes one on every commit after `auto <keep>` | retention: before taking a new one, the oldest AUTO ones are dropped so at most `keep` remain (also when the table is full) |
+| PRE | `ckpt_pre(v)` → id | state just before a risky operation | until deleted |
+| POST | `ckpt_post(v, pre_id)` → id | state just after it; `pair` links PRE ↔ POST | until deleted (deleting one unlinks the other) |
+
+Manual names must be unique, must not be all digits (they would look like
+ids) and must not start with `auto-`, `pre-` or `post-` (generated names).
+Anywhere a checkpoint is named, its id works too.
+
+### Operations
+
 | operation | steps | cost |
 |---|---|---|
-| `ckpt_create(name)` | new root entry, `root = live.root`, `refs[root]++`, `id = next_id++` | 0 blocks copied |
-| write after | `node_cow` sees `refs > 1` on the path and copies it; old data block −1 (checkpoint keeps it) | only changed path |
-| `ckpt_rollback(name, keep_newer)` | `refs[target]++`, drop old live tree, `live.root = target`; optionally delete checkpoints with larger id | frees only blocks the old live tree alone used |
-| `ckpt_rollback_back(n, keep_newer)` | sort checkpoints by id, newest first; roll back to element `n-1` | — |
-| `ckpt_delete(name)` | drop its tree, clear entry | frees only its private blocks |
-| `ckpt_read(name)` | returns a read-only `CowTree` for `fs_read`/`fs_list` | — |
+| write after a checkpoint | `node_cow` sees `refs > 1` on the path and copies it; old data block −1 (the checkpoint keeps it) | only the changed path |
+| `ckpt_rollback(ckpt, keep_newer)` | `refs[target]++`, drop old live tree, `live.root = target`; with `keep_newer = 0` delete checkpoints with a larger id | frees only blocks the old live tree alone used |
+| `ckpt_rollback_back(n, keep_newer)` | sort all checkpoints by id, newest first; roll back to element `n-1` | — |
+| `ckpt_undo(pre_id)` | roll back to a PRE checkpoint, keeping newer ones | — |
+| `ckpt_diff(a, b)` | list both trees' files; per file compare size, then each page's block number, and only if the numbers differ the bytes | mostly pointer compares |
+| `ckpt_delete(ckpt)` / `ckpt_delete_kind(kind)` | drop the tree(s), clear entries | frees only private blocks |
+| `ckpt_read(ckpt)` | a read-only `CowTree` for `fs_read` / `fs_list` | — |
 
 **Rolling back N checkpoints.** Because every checkpoint is an independent
 root (not a diff against the previous one), rolling back to "3 back" is the
-same cost as "1 back", and checkpoints newer than the target remain usable
-(roll forward), unless `keep_newer = 0`.
+same cost as "1 back", whatever the kinds in between, and checkpoints newer
+than the target remain usable (roll forward), unless `keep_newer = 0`.
 
 Example (from `make demo`):
 
 ```
-1 back = c4 : notes.txt = "version 4"
-2 back = c3 : notes.txt = "version 3"
-3 back = c2 : notes.txt = "version 2"   <- rollback 3 goes here
-4 back = c1 : notes.txt = "version 1"
+PRE checkpoint 9, then a risky operation:
+POST checkpoint 10. what the operation changed:
+  - removed  todo.txt
+  ~ modified notes.txt
+  + added    tmp.log
+1 back: id 10 post   post-10
+2 back: id 9  pre    pre-9
+3 back: id 8  auto   auto-8
+4 back: id 7  auto   auto-7      <- auto 5 and 6 removed by retention (keep 2)
 ```
 
 ## 7. Duplication (`features/duplication`)
