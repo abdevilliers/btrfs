@@ -4,7 +4,7 @@
 static int find_slot(const DentryTable *dt, const char *name) {
     int i;
     for(i = 0; i < MAXDENTRIES; i++) {
-        if(dt->entries[i].used && (strcmp(dt->entries[i].name, name) == 0)) return (int)dt.entries[i].inode_slot;
+        if(dt->entries[i].used && (strcmp(dt->entries[i].name, name) == 0)) return (int)dt->entries[i].inode_slot;
     }
 
     return -1;

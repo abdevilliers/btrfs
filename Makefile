@@ -11,7 +11,7 @@ INC     := -Icore -Ifeatures/checkpoint -Ifeatures/duplication -Ifeatures/recove
 SRC     := $(wildcard core/*.c) $(wildcard features/*/*.c)
 HDR     := $(wildcard core/*.h) $(wildcard features/*/*.h)
 
-all: build/tests build/crash-test build/stress-test build/demo build/demo-checkpoints build/btrfs-shell
+all: build/tests build/crash-test build/stress-test build/demo build/demo-checkpoints build/btrfs-shell build/fs-shell
 
 build/tests: tests/tests.c $(SRC) $(HDR) | build
 	$(CC) $(CFLAGS) $(INC) -o $@ $(SRC) $<
@@ -30,6 +30,10 @@ build/demo-checkpoints: demo/demo_checkpoints.c $(SRC) $(HDR) | build
 
 build/btrfs-shell: tools/btrfs-shell.c $(SRC) $(HDR) | build
 	$(CC) $(CFLAGS) $(INC) -o $@ $(SRC) $<
+
+build/fs-shell: tools/fs-shell.c $(SRC) $(HDR) | build
+	$(CC) $(CFLAGS) $(INC) -o $@ $(SRC) $<
+
 
 build:
 	mkdir -p build
